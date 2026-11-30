@@ -493,22 +493,33 @@ input,select,button,.nav{border-color:#85829c;color:var(--home-ink)}
   border: 0;
   background: transparent;
 }
-.settings-avatar-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-inline-start: auto; }
+.settings-avatar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+.settings-avatar-actions :is([data-avatar-choose], [data-avatar-remove]) {
+  min-height: 44px;
+  padding: 8px 12px;
+  line-height: 1.25;
+  white-space: nowrap;
+}
 .settings-content [data-avatar-choose] {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  min-height: 44px;
   background: #fff;
   color: #3730a3;
 }
 .settings-content [data-avatar-remove] {
-  min-height: 44px;
   background: transparent;
-  color: var(--home-muted);
+  color: var(--settings-danger);
   border-color: transparent;
-  text-decoration: underline;
-  text-underline-offset: 3px;
+  text-decoration: none;
+}
+.settings-content [data-avatar-remove]:enabled:hover {
+  background: var(--settings-rose);
 }
 .settings-avatar-feedback:empty { margin: 0; }
 .account-top-link:focus-visible { outline-offset: 2px; }
@@ -551,16 +562,16 @@ input,select,button,.nav{border-color:#85829c;color:var(--home-ink)}
 .settings-email-label {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
 }
 .settings-email-label .settings-verified {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 0;
-  background: transparent;
-  color: #047857;
+  padding: 2px 8px;
+  line-height: 1.25;
   white-space: nowrap;
 }
 .settings-service-logo {

@@ -387,7 +387,15 @@
 :is(.dark, [data-theme="dark"]) .settings-service-logo { background: var(--theme-hover); }
 :is(.dark, [data-theme="dark"]) :is(.settings-status, .settings-verified) { background: var(--theme-emerald-soft); color: var(--theme-emerald); }
 :is(.dark, [data-theme="dark"]) .settings-sync::before { color: var(--theme-emerald); }
-:is(.dark, [data-theme="dark"]) .settings-content [data-avatar-remove] { color: var(--theme-emerald); }
+:is(.dark, [data-theme="dark"]) .settings-content [data-avatar-choose] {
+  background: var(--theme-indigo-soft);
+  border-color: var(--theme-indigo);
+  color: var(--theme-ink);
+}
+:is(.dark, [data-theme="dark"]) .settings-content [data-avatar-choose]:enabled:hover {
+  background: var(--theme-indigo);
+  color: var(--theme-canvas);
+}
 :is(.dark, [data-theme="dark"]) .settings-content dialog::backdrop { background: var(--theme-scrim); }
 :is(.dark, [data-theme="dark"]) .settings-content .settings-danger { background: var(--theme-danger-fill); border-color: var(--theme-danger-border); }
 :is(.dark, [data-theme="dark"]) .settings-danger :is(h2 .settings-icon, .settings-warning) { color: var(--theme-rose); }
