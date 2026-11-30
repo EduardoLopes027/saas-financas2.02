@@ -141,6 +141,17 @@ test('lançamentos persistem e ficam isolados entre duas contas', async t => {
   assert.equal(deleted.status, 204);
   assert.equal((await api(download, { cookie: a.cookie })).status, 404);
 
+  await require('./cards.test-helper.cjs').checkCardsApi((route, { method, cookie, body }) =>
+    fetch(app.url + '/api/' + route, {
+      method,
+      headers: {
+        ...(cookie && { Cookie: cookie }),
+        ...(body && { 'Content-Type': 'application/json' }),
+        Origin: app.url,
+      },
+      body: body && JSON.stringify(body),
+    }), a.cookie, b.cookie);
+
   const sessionA = await (await api('/api/auth/session', { cookie: a.cookie })).json();
   const logout = await api('/api/auth/logout', { body: { expectedUserId: sessionA.user.id }, cookie: a.cookie });
   assert.equal(logout.status, 204);

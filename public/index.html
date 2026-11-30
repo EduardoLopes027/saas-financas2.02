@@ -20,6 +20,7 @@
 <link rel="stylesheet" href="./assets/css/auth.css">
 <link rel="stylesheet" href="./assets/css/transactions.css">
 <link rel="stylesheet" href="./assets/css/new-entry.css">
+<link rel="stylesheet" href="./assets/css/cards.css">
 <link rel="stylesheet" href="./assets/css/dark-theme.css">
 <body class="account-mode account-gated">
 <a class="skip" href="#principal">Pular para o conteúdo</a>
@@ -28,7 +29,7 @@
 <nav aria-label="Navegação principal">
   <a class="nav" href="#painel" title="Home"><span class="material-symbols-outlined" aria-hidden="true">grid_view</span><span class="nav-label">Home</span></a>
   <a class="nav" href="#lancamentos" title="Lançamentos"><span class="material-symbols-outlined" aria-hidden="true">receipt_long</span><span class="nav-label">Lançamentos</span></a>
-  <span class="nav" aria-disabled="true" title="Cartões indisponíveis no protótipo"><span class="material-symbols-outlined" aria-hidden="true">credit_card</span>Cartões</span>
+  <a class="nav" href="#cartoes" title="Cartões"><span class="material-symbols-outlined" aria-hidden="true">credit_card</span><span class="nav-label">Cartões</span></a>
   <span class="nav" aria-disabled="true" title="Investimentos indisponíveis no protótipo"><span class="material-symbols-outlined" aria-hidden="true">trending_up</span>Investimentos</span>
   <span class="nav" aria-disabled="true" title="Planejamento indisponível no protótipo"><span class="material-symbols-outlined" aria-hidden="true">account_balance_wallet</span>Planejamento</span>
 </nav>
@@ -57,7 +58,7 @@
 <nav class="mobile-dock" aria-label="Navegação inferior">
   <a href="#painel" aria-label="Home"><span class="material-symbols-outlined" aria-hidden="true">grid_view</span></a>
   <a href="#lancamentos" aria-label="Lançamentos"><span class="material-symbols-outlined" aria-hidden="true">receipt_long</span></a>
-  <button type="button" disabled aria-label="Cartões indisponíveis"><span class="material-symbols-outlined" aria-hidden="true">credit_card</span></button>
+  <a href="#cartoes" aria-label="Cartões"><span class="material-symbols-outlined" aria-hidden="true">credit_card</span></a>
   <button type="button" data-mobile-spending aria-label="Gastos semanais"><span class="material-symbols-outlined" aria-hidden="true">trending_up</span></button>
   <button type="button" data-mobile-menu aria-label="Configurações do protótipo"><span class="material-symbols-outlined transactions-desktop-label" aria-hidden="true">tune</span><svg class="transactions-mobile-only" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
 </nav>
@@ -574,6 +575,7 @@
 </div>
 </template>
 <script src="./assets/js/new-entry.js"></script>
+<script src="./assets/js/cards.js"></script>
 <script src="./assets/js/monthly-balance.js"></script>
 <script src="./assets/js/app.js"></script>
 </html>

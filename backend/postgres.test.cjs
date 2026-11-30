@@ -252,6 +252,14 @@ test('PostgreSQL descartável com papel restrito: autenticação, Google OAuth, 
   const recoveryMigration = await readFile(join(__dirname, '../supabase/migrations/20261127010000_password_recovery.sql'), 'utf8');
   await db.exec(recoveryMigration);
   await db.exec(recoveryMigration);
+  const cardsMigration = await readFile(join(__dirname, '../supabase/migrations/20261130000000_cards.sql'), 'utf8');
+  await db.exec(cardsMigration);
+  await db.exec(cardsMigration);
+  const bankThemeMigration = await readFile(join(__dirname, '../supabase/migrations/20261130010000_card_bank_themes.sql'), 'utf8');
+  await db.exec(`ALTER TABLE finflow_private.cards
+    DROP CONSTRAINT cards_card_theme_check,
+    ADD CONSTRAINT cards_card_theme_check CHECK (card_theme IN ('purple','navy','green','red','rose'))`);
+  await db.exec(bankThemeMigration);
   await db.exec(schema);
   const [permissions] = (await db.query(`
     SELECT has_schema_privilege('anon','finflow_private','USAGE') AS anon,
@@ -386,6 +394,10 @@ test('PostgreSQL descartável com papel restrito: autenticação, Google OAuth, 
   assert.deepEqual(await dates(), ['2096-03-31', '2096-02-29', '2096-01-31']);
   assert.equal((await api(path, { method: 'DELETE', cookie: a })).status, 204);
   assert.equal((await api(path, { method: 'DELETE', cookie: a })).status, 404);
+  await require('./cards.test-helper.cjs').checkCardsApi(api, a, b, async () => {
+    const [row] = await sql.unsafe('SELECT count(*)::integer AS count FROM finflow_private.cards');
+    assert.equal(row.count, 0);
+  });
   assert.equal((await api('auth/logout', { method: 'POST', cookie: a, body: { expectedUserId: user.id } })).status, 204);
   assert.equal((await api('auth/session', { cookie: a })).status, 401);
   assert.equal((await api('auth/session', { cookie: b })).status, 200);

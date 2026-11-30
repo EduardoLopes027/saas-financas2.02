@@ -6,6 +6,7 @@ const { createServer } = require('node:http');
 const { dirname, join } = require('node:path');
 const { promisify } = require('node:util');
 const { transactionFields, transactionStore, MAX_TRANSACTION_BODY } = require('./transactions.cjs');
+const { CardUnavailableError } = require('./cards.cjs');
 const { callbackPath, challenge, failure, flowCookie, newFlow, readFlow, redirect } = require('./google-oauth.cjs');
 
 const {
@@ -32,10 +33,12 @@ const assets = new Map([
   ["/Prototipo.html",["index.html","text/html; charset=utf-8"]],
   ["/assets/css/app.css",["assets/css/app.css","text/css; charset=utf-8"]],
   ["/assets/css/auth.css",["assets/css/auth.css","text/css; charset=utf-8"]],
+  ["/assets/css/cards.css",["assets/css/cards.css","text/css; charset=utf-8"]],
   ["/assets/css/transactions.css",["assets/css/transactions.css","text/css; charset=utf-8"]],
   ["/assets/css/stitch-home.css",["assets/css/stitch-home.css","text/css; charset=utf-8"]],
   ["/assets/css/dark-theme.css",["assets/css/dark-theme.css","text/css; charset=utf-8"]],
   ["/assets/css/new-entry.css",["assets/css/new-entry.css","text/css; charset=utf-8"]],
+  ["/assets/js/cards.js",["assets/js/cards.js","text/javascript; charset=utf-8"]],
   ["/assets/js/app.js",["assets/js/app.js","text/javascript; charset=utf-8"]],
   ["/assets/js/new-entry.js",["assets/js/new-entry.js","text/javascript; charset=utf-8"]],
   ["/assets/js/monthly-balance.js",["assets/js/monthly-balance.js","text/javascript; charset=utf-8"]],
@@ -241,12 +244,13 @@ async function sqliteStore(databasePath) {
       clearAttempts.run(bucket);
       return Boolean(recordAttempt.get(bucket, MAX_ATTEMPTS));
     },
+    cards: transactions.cards,
     transactions,
   };
 }
 
 function createHandler(store, { secure = false, postgres = false, expectedOrigin, google, recovery, deferRecovery } = {}) {
-  const { transactions } = store;
+  const { cards, transactions } = store;
   const maxAmount = postgres ? POSTGRES_MAX_AMOUNT : Number.MAX_SAFE_INTEGER;
   const maxBody = secure ? HOSTED_MAX_BODY : MAX_TRANSACTION_BODY;
   let activeHashes = 0;
@@ -476,14 +480,33 @@ function createHandler(store, { secure = false, postgres = false, expectedOrigin
       const downloadReceipt = request.method === 'GET' && pathname.startsWith('/api/transactions/')
         && pathname.endsWith('/receipt');
       const updateTransaction = request.method === 'PATCH' && pathname.startsWith('/api/transactions/');
-      const jsonPost = route.startsWith('POST /api/auth/') || route === 'POST /api/transactions' || updateTransaction;
+      const cardItem = pathname.startsWith('/api/cards/') && ['PATCH', 'DELETE'].includes(request.method);
+      const jsonPost = route.startsWith('POST /api/auth/') || route === 'POST /api/transactions'
+        || updateTransaction || route === 'POST /api/cards' || (cardItem && request.method === 'PATCH');
       const accountMutation = ['PATCH /api/auth/profile', 'PATCH /api/user/profile', 'DELETE /api/user/account'].includes(route);
-      if (jsonPost || deleteTransaction || accountMutation) {
+      if (jsonPost || deleteTransaction || accountMutation || cardItem) {
         if ((secure || request.headers.origin !== undefined) && request.headers.origin !== origin) {
           throw new HttpError(403, 'origin_not_allowed');
         }
         const type = request.headers['content-type']?.split(';')[0].trim().toLowerCase();
         if ((jsonPost || accountMutation) && type !== 'application/json') throw new HttpError(415, 'json_required');
+      }
+
+      if (cardItem) {
+        const { id: userId } = await requireSession(request);
+        const rawId = pathname.slice('/api/cards/'.length);
+        const id = Number(rawId);
+        if (!/^[1-9]\d*$/.test(rawId) || id > 2147483647) throw new HttpError(400, 'invalid_card');
+        if (request.method === 'DELETE') {
+          if (!await cards.remove(userId, id)) throw new HttpError(404, 'not_found');
+          return json(response, 200, { ok: true });
+        }
+        const body = await readJson(request, 8192);
+        await requireSession(request);
+        const item = await cards.update(userId, id, body);
+        if (item === undefined) throw new HttpError(404, 'not_found');
+        if (item === null) throw new HttpError(400, 'invalid_card');
+        return json(response, 200, { item });
       }
 
       if (deleteTransaction || downloadReceipt || updateTransaction) {
@@ -582,6 +605,18 @@ function createHandler(store, { secure = false, postgres = false, expectedOrigin
             'Cache-Control': 'no-store',
           }).end();
         }
+        case 'GET /api/cards': {
+          const { id } = await requireSession(request);
+          return json(response, 200, await cards.list(id));
+        }
+        case 'POST /api/cards': {
+          await requireSession(request);
+          const body = await readJson(request, 8192);
+          const { id } = await requireSession(request);
+          const item = await cards.create(id, body);
+          if (!item) throw new HttpError(400, 'invalid_card');
+          return json(response, 201, { item });
+        }
         case 'GET /api/transactions': {
           const { id } = await requireSession(request);
           return json(response, 200, { items: await transactions.list(id) });
@@ -604,6 +639,7 @@ function createHandler(store, { secure = false, postgres = false, expectedOrigin
         'Content-Type': asset[1], 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
       }).end(content);
     } catch (error) {
+      if (error instanceof CardUnavailableError) return json(response, 409, { error: 'card_unavailable' });
       if (error instanceof AvatarBusyError) return json(response, 503, { error: 'avatar_processing_busy' });
       if (error instanceof HttpError) {
         if (!secure && error.status === 413) response.setHeader('Connection', 'close');

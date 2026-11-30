@@ -22,7 +22,7 @@ const entryIconPaths = {
 const entryIcon = name => '<svg class="entry-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+ entryIconPaths[name] +'"/></svg>';
 const blankEntry = () => ({
   type:'Despesa', amount:'0,00', date:localCalendarDate(), category:'', description:'',
-  paymentMethod:'', destinationPaymentMethod:'', status:'Pago', notes:'',
+  paymentMethod:'', destinationPaymentMethod:'', cardId:'', status:'Pago', statusExplicit:false, notes:'',
   repeat:false, recurrence:'Mensal', split:false, installments:2, receipt:null
 });
 const entryField = (name, label, control) =>
@@ -48,7 +48,7 @@ function mountEntry(item = null, origin = null, asSheet = false){
     editId:item.id, type:item.type, category:item.category, description:item.description, date:item.date,
     amount:formatEntryAmount(item.amount),
     paymentMethod:item.paymentMethod ?? '', destinationPaymentMethod:item.destinationPaymentMethod ?? '',
-    status:item.status ?? '', notes:item.notes ?? '', receipt:item.receipt ?? null
+    cardId:item.cardId == null ? '' : String(item.cardId), status:item.status ?? '', notes:item.notes ?? '', receipt:item.receipt ?? null
   } : blankEntry();
   const data = savedDraft ?? baseline;
   const sheet = asSheet ? document.createElement('dialog') : null;
@@ -98,6 +98,7 @@ function mountEntry(item = null, origin = null, asSheet = false){
           ${sheet ? '' : dateField}
           <div class="entry-payment-field">${entryField('paymentMethod',sheet ? mobileLabel('<span data-entry-payment-label></span>','payment') : item && !item.paymentMethod && data.type !== 'Transferência' ? 'Conta / meio de pagamento' : 'Conta / meio de pagamento *',entrySelect('paymentMethod',paymentMethods,data.paymentMethod))}
           <small data-entry-text="payment-help"></small></div>
+          ${entryField('cardId','Cartão de crédito (opcional)','<select name="cardId" aria-describedby="entry-error-cardId"><option value="">Sem cartão vinculado</option></select><small>Somente despesas em aberto entram na fatura.</small>')}
           ${entryField('destinationPaymentMethod','Conta / meio de destino *',entrySelect('destinationPaymentMethod',paymentMethods,data.destinationPaymentMethod))}
           ${sheet ? dateField : ''}
           ${sheet ? entrySheetStatus(data.status,item) : entryField('status','Status',entrySelect('status',transactionStatuses,data.status,item && !item.status ? 'Não informado' : ''))}
@@ -328,6 +329,39 @@ function wireEntry(data,baseline,item,root,origin){
   const element = root.querySelector('.entry-form');
   const field = name => element.elements.namedItem(name);
   const status = element.querySelector('#form-status');
+  const cardSelect = field('cardId');
+  const cardLabel = cardSelect.closest('label');
+  const cardMessage = element.querySelector('#entry-error-cardId');
+  const epochAtMount = accountEpoch;
+  const eligibleForCard = () => field('kind').value === 'Despesa' && field('paymentMethod').value === 'Cartão de crédito' && !field('repeat').checked;
+  if(data.cardId) cardSelect.add(new Option('Cartão vinculado',data.cardId,true,true));
+  let cardQueryStarted = false;
+  let statusExplicit = data.statusExplicit;
+  function updateCardField(){
+    const visible = eligibleForCard();
+    cardLabel.hidden = !visible;
+    cardSelect.disabled = !visible;
+    if(!visible || cardQueryStarted) return;
+    cardQueryStarted = true;
+    loadCards().then(({items})=>{
+      if(!element.isConnected || epochAtMount !== accountEpoch) return;
+      cardMessage.textContent = '';
+      const selected = cardSelect.value;
+      cardSelect.length = 1;
+      for(const card of items){
+        const id = String(card.id);
+        if((!card.active || card.isLocked) && id !== baseline.cardId) continue;
+        cardSelect.add(new Option(card.name+' · •••• '+card.last4Digits,id));
+      }
+      if(selected && !Array.from(cardSelect.options).some(option=>option.value === selected))
+        cardSelect.add(new Option('Cartão vinculado',selected));
+      cardSelect.value = selected;
+    }).catch(()=>{
+      if(!element.isConnected || epochAtMount !== accountEpoch) return;
+      cardQueryStarted = false;
+      cardMessage.textContent = 'Não foi possível carregar cartões. Você ainda pode salvar o lançamento.';
+    });
+  }
   const amountInput = field('amount');
   let maskedAmount = amountInput.value;
   const moveAmountCaret = () => amountInput.setSelectionRange(amountInput.value.length,amountInput.value.length);
@@ -338,8 +372,8 @@ function wireEntry(data,baseline,item,root,origin){
   const read = () => ({
     ...(item ? {editId:item.id} : {}),
     type:field('kind').value,amount:field('amount').value,date:field('date').value,category:field('category').value,
-    description:field('description').value,paymentMethod:field('paymentMethod').value,
-    destinationPaymentMethod:field('destinationPaymentMethod').value,status:field('status').value,notes:field('notes').value,
+    description:field('description').value,paymentMethod:field('paymentMethod').value,cardId:eligibleForCard() ? cardSelect.value : '',
+    destinationPaymentMethod:field('destinationPaymentMethod').value,status:field('status').value,statusExplicit,notes:field('notes').value,
     repeat:field('repeat').checked,recurrence:field('recurrence').value,
     split:field('split').checked,installments:Number(field('installments').value),receipt
   });
@@ -349,6 +383,8 @@ function wireEntry(data,baseline,item,root,origin){
     else field(name).removeAttribute('aria-invalid');
   }
   function refresh(){
+    updateCardField();
+    if(!item && !statusExplicit) field('status').value = eligibleForCard() && cardSelect.value ? 'Pendente' : baseline.status;
     draft = read();
     const cents = parseCents(draft.amount);
     const transfer = draft.type === 'Transferência';
@@ -399,6 +435,7 @@ function wireEntry(data,baseline,item,root,origin){
   }
   element.addEventListener('input',event=>{
     const {name} = event.target;
+    if(name === 'status') statusExplicit = true;
     if(['receipt','kind','repeat','split'].includes(name)) return;
     if(name === 'amount'){
       const cents = parseCents(amountInput.value);
@@ -411,6 +448,7 @@ function wireEntry(data,baseline,item,root,origin){
   });
   element.addEventListener('change',event=>{
     const {name} = event.target;
+    if(name === 'status') statusExplicit = true;
     if(name === 'kind'){
       field('category').innerHTML = '<option value="">Selecione</option>' + options(categories[field('kind').value],'');
       if(field('kind').value === 'Transferência') field('category').value = 'Transferência';
@@ -453,7 +491,7 @@ function wireEntry(data,baseline,item,root,origin){
     if(!saveBusy) chooseReceipt(event.dataTransfer.files);
   });
   const dialog = root.querySelector('.entry-dialog');
-  const hasChanges = () => Object.entries(read()).some(([key,value]) => value !== baseline[key]);
+  const hasChanges = () => Object.entries(read()).some(([key,value]) => key !== 'statusExplicit' && value !== baseline[key]);
   const leave = () => {
     draft = null;
     if(origin) finishMobileEntry(origin);
@@ -510,6 +548,7 @@ function wireEntry(data,baseline,item,root,origin){
     const record = {
       type:current.type,category:current.category,amount:cents,date:current.date,description:current.description.trim(),
       ...(current.paymentMethod ? {paymentMethod:current.paymentMethod} : {}),
+      ...(current.cardId ? {cardId:Number(current.cardId)} : item?.cardId != null ? {cardId:null} : {}),
       ...(current.status ? {status:current.status} : {}),
       ...(transfer ? {destinationPaymentMethod:current.destinationPaymentMethod} : {}),
       ...(item || current.notes.trim() ? {notes:current.notes.trim()} : {}),
@@ -575,6 +614,7 @@ function wireEntry(data,baseline,item,root,origin){
       if(error.status === 401){expireAccount();return;}
       status.textContent = error.status === 413 ? 'O comprovante excede o tamanho permitido.'
         : error.status === 404 && item ? 'Este lançamento não está mais disponível para edição.'
+        : error.status === 409 && current.cardId ? 'Este cartão está indisponível. Selecione outro cartão ou remova o vínculo.'
         : error.status === 400 ? 'Confira os dados e o formato do comprovante.'
         : 'Não foi possível confirmar o salvamento. Confira o Extrato antes de reenviar.';
       return;

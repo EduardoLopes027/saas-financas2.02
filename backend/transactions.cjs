@@ -1,5 +1,7 @@
 'use strict';
 
+const { needsCardCheck, sqliteCards, CardUnavailableError } = require('./cards.cjs');
+
 const categories = new Map([
   ['Receita', ['Salário', 'Outras receitas']],
   ['Despesa', ['Moradia', 'Alimentação', 'Transporte', 'Lazer', 'Outras despesas']],
@@ -46,7 +48,7 @@ function transactionFields(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
   const {
     type, category, amount, date, description = '', paymentMethod, status,
-    destinationPaymentMethod, notes, recurrence, installments = 1, receipt,
+    destinationPaymentMethod, notes, recurrence, installments = 1, receipt, cardId,
   } = body;
   if (!categories.get(type)?.includes(category) || !isCalendarDate(date)
       || !Number.isSafeInteger(amount) || amount <= 0
@@ -60,6 +62,8 @@ function transactionFields(body) {
       || (notes != null && (typeof notes !== 'string' || notes.length > 2000))
       || (recurrence != null && !recurrences.has(recurrence))
       || !Number.isInteger(installments) || installments < 1 || installments > 48
+      || (cardId != null && (!Number.isInteger(cardId) || cardId < 1 || cardId > 2147483647
+        || type !== 'Despesa' || paymentMethod !== 'Cartão de crédito' || recurrence != null))
       || amount < installments || (recurrence != null && installments > 1)
       || (installments > 1 && !occurrenceDate(date, 'Mensal', installments - 1))) {
     return null;
@@ -67,6 +71,7 @@ function transactionFields(body) {
   const fields = { type, category, amount, date, description: description.trim() || category };
   if (paymentMethod != null) fields.paymentMethod = paymentMethod;
   if (status != null) fields.status = status;
+  if (cardId != null) fields.cardId = cardId;
   if (destinationPaymentMethod != null) fields.destinationPaymentMethod = destinationPaymentMethod;
   if (notes != null) fields.notes = notes;
   if (recurrence != null) fields.recurrence = recurrence;
@@ -120,7 +125,7 @@ function* transactionRows(fields) {
 
 const editable = [
   'type', 'category', 'amount', 'date', 'description', 'paymentMethod', 'status',
-  'destinationPaymentMethod', 'notes', 'receipt',
+  'destinationPaymentMethod', 'notes', 'receipt', 'cardId',
 ];
 
 function updateFields(current, body, maxAmount) {
@@ -131,6 +136,10 @@ function updateFields(current, body, maxAmount) {
   if (!Object.hasOwn(body, 'destinationPaymentMethod') && merged.type !== current.type) {
     merged.destinationPaymentMethod = undefined;
   }
+  if (!Object.hasOwn(body, 'cardId') && (merged.type !== 'Despesa' || merged.paymentMethod !== 'Cartão de crédito')) {
+    merged.cardId = null;
+  }
+  if (merged.cardId != null && current.recurrence) return null;
   const fields = transactionFields(merged);
   if (!fields || fields.amount > maxAmount) return null;
   if (body.receipt === null) fields.receipt = null;
@@ -138,6 +147,7 @@ function updateFields(current, body, maxAmount) {
 }
 
 function transactionStore(db) {
+  const cards = sqliteCards(db);
   function atomic(action) {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -184,7 +194,18 @@ function transactionStore(db) {
         DROP TABLE legacy_transactions;
       `);
     }
+    if (!has('card_id')) db.exec('ALTER TABLE transactions ADD COLUMN card_id INTEGER REFERENCES cards(id) ON DELETE SET NULL');
     db.exec(`
+      CREATE INDEX IF NOT EXISTS transactions_user_card_date
+        ON transactions(user_id, card_id, date) WHERE card_id IS NOT NULL;
+      CREATE TRIGGER IF NOT EXISTS transactions_card_owner_insert BEFORE INSERT ON transactions
+        WHEN NEW.card_id IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM cards WHERE id = NEW.card_id AND user_id = NEW.user_id
+        ) BEGIN SELECT RAISE(ABORT, 'invalid card owner'); END;
+      CREATE TRIGGER IF NOT EXISTS transactions_card_owner_update BEFORE UPDATE OF card_id, user_id ON transactions
+        WHEN NEW.card_id IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM cards WHERE id = NEW.card_id AND user_id = NEW.user_id
+        ) BEGIN SELECT RAISE(ABORT, 'invalid card owner'); END;
       CREATE INDEX IF NOT EXISTS transactions_user_date ON transactions(user_id, date DESC, id DESC);
       CREATE TABLE IF NOT EXISTS transaction_receipts (
         transaction_id INTEGER PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE,
@@ -203,7 +224,7 @@ function transactionStore(db) {
   const selectItems = `
     SELECT t.id, type, category, amount, date, description, payment_method AS paymentMethod, status,
       destination_payment_method AS destinationPaymentMethod, notes, recurrence,
-      installments, installment_number AS installmentNumber,
+      installments, installment_number AS installmentNumber, t.card_id AS cardId,
       r.name AS receiptName, r.mime_type AS receiptMimeType, length(r.bytes) AS receiptSize
     FROM transactions t LEFT JOIN transaction_receipts r ON r.transaction_id = t.id
     `;
@@ -211,13 +232,13 @@ function transactionStore(db) {
   const find = db.prepare(selectItems + ' WHERE t.user_id = ? AND t.id = ?');
   const update = db.prepare(`
     UPDATE transactions SET type=?, category=?, amount=?, date=?, description=?,
-      payment_method=?, status=?, destination_payment_method=?, notes=? WHERE user_id=? AND id=?
+      payment_method=?, status=?, destination_payment_method=?, notes=?, card_id=? WHERE user_id=? AND id=?
   `);
   const deleteReceipt = db.prepare('DELETE FROM transaction_receipts WHERE transaction_id = ?');
   const insert = db.prepare(`
     INSERT INTO transactions (user_id, type, category, amount, date, description, payment_method, status,
-      destination_payment_method, notes, recurrence, installments, installment_number)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      destination_payment_method, notes, recurrence, installments, installment_number, card_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const remove = db.prepare('DELETE FROM transactions WHERE id = ? AND user_id = ?');
   const saveReceipt = db.prepare('INSERT INTO transaction_receipts VALUES (?, ?, ?, ?)');
@@ -235,12 +256,19 @@ function transactionStore(db) {
   `);
   const advanceRule = db.prepare('UPDATE transaction_recurrences SET next_index = ?, next_date = ? WHERE id = ?');
 
+  const usableCard = db.prepare('SELECT id FROM cards WHERE user_id = ? AND id = ? AND is_locked = 0 AND active = 1');
+  function checkCard(userId, previous, fields) {
+    if (needsCardCheck(previous, fields) && !usableCard.get(userId, fields.cardId)) {
+      throw new CardUnavailableError();
+    }
+  }
+
   function insertItem(userId, fields) {
     const { type, category, amount, date, description, paymentMethod = null, status = null,
       destinationPaymentMethod = null, notes = null, recurrence = null, installments = null,
-      installmentNumber = null } = fields;
+      installmentNumber = null, cardId = null } = fields;
     const { lastInsertRowid: id } = insert.run(userId, type, category, amount, date, description,
-      paymentMethod, status, destinationPaymentMethod, notes, recurrence, installments, installmentNumber);
+      paymentMethod, status, destinationPaymentMethod, notes, recurrence, installments, installmentNumber, cardId);
     return { id, ...fields };
   }
 
@@ -251,16 +279,19 @@ function transactionStore(db) {
   }
 
   return {
+    cards,
     update(userId, id, body, maxAmount) {
       return atomic(() => {
         const row = find.get(userId, id);
         if (!row) return undefined;
-        const fields = updateFields(itemFromRow(row), body, maxAmount);
+        const current = itemFromRow(row);
+        const fields = updateFields(current, body, maxAmount);
         if (!fields) return null;
+        checkCard(userId, current, fields);
         const { type, category, amount, date, description, paymentMethod = null, status = null,
-          destinationPaymentMethod = null, notes = null, receipt } = fields;
+          destinationPaymentMethod = null, notes = null, receipt, cardId = null } = fields;
         update.run(type, category, amount, date, description, paymentMethod, status,
-          destinationPaymentMethod, notes, userId, id);
+          destinationPaymentMethod, notes, cardId, userId, id);
         if (receipt !== undefined) {
           deleteReceipt.run(id);
           if (receipt) saveReceipt.run(id, receipt.name, receipt.mimeType, receipt.bytes);
@@ -291,6 +322,7 @@ function transactionStore(db) {
     },
     create(userId, { receipt, ...fields }) {
       return atomic(() => {
+        checkCard(userId, null, fields);
         let item;
         for (const row of transactionRows(fields)) {
           const inserted = insertItem(userId, row);

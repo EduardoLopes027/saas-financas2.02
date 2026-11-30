@@ -3,6 +3,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const root = path.join(__dirname, '..', 'public');
 const routes = new Map([
+  ["/assets/css/cards.css",["assets/css/cards.css","text/css; charset=utf-8"]],
+  ["/assets/js/cards.js",["assets/js/cards.js","text/javascript; charset=utf-8"]],
   ["/",["index.html","text/html; charset=utf-8"]],
   ["/index.html",["index.html","text/html; charset=utf-8"]],
   ["/Prototipo.html",["index.html","text/html; charset=utf-8"]],
@@ -37,4 +39,4 @@ const server = http.createServer((request, response) => {
     response.writeHead(200, { 'Content-Type': asset[1], 'Cache-Control': 'no-store' }).end(content);
   });
 });
-server.listen(4173, 'localhost', () => console.log('FinFlow: http://localhost:4173'));
+server.listen(4173, '127.0.0.1', () => console.log('FinFlow: http://127.0.0.1:4173'));

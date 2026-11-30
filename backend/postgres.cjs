@@ -3,11 +3,26 @@
 const { X509Certificate } = require('node:crypto');
 const { occurrenceDate, localDate, transactionRows, updateFields } = require('./transactions.cjs');
 
+const { cardsStore, needsCardCheck, saoPauloDate, CardUnavailableError } = require('./cards.cjs');
+
 const schema = 'finflow_private';
+
+async function lockCards(query, userId) {
+  // Take this before locking a transaction row, since card deletion can detach those rows.
+  await query.unsafe('SELECT pg_advisory_xact_lock(704311, $1::integer)', [userId]);
+  await query.unsafe("SELECT set_config('finflow.card_user_id', $1, true)", [String(userId)]);
+}
+
+async function checkCard(query, userId, previous, fields) {
+  if (!needsCardCheck(previous, fields)) return;
+  const [card] = await query.unsafe(`SELECT id FROM ${schema}.cards
+    WHERE user_id = $1 AND id = $2 AND active AND NOT is_locked`, [userId, fields.cardId]);
+  if (!card) throw new CardUnavailableError();
+}
 const columns = `t.id, t.type, t.category, (t.amount * 100)::bigint AS amount, t.date::text AS date,
   t.description, t.payment_method AS "paymentMethod", t.status,
   t.destination_payment_method AS "destinationPaymentMethod", t.notes, t.recurrence,
-  t.installments, t.installment_number AS "installmentNumber"`;
+  t.installments, t.installment_number AS "installmentNumber", t.card_id AS "cardId"`;
 const receiptColumns = `r.name AS "receiptName", r.mime_type AS "receiptMimeType",
   octet_length(r.bytes) AS "receiptSize"`;
 const joinReceipt = `LEFT JOIN ${schema}.transaction_receipts r
@@ -43,10 +58,10 @@ async function ensureReferences(query, userId, fields) {
 async function insertItem(query, userId, fields) {
   const [row] = await query.unsafe(`INSERT INTO ${schema}.transactions AS t
     (user_id, type, category, amount, date, description, payment_method, status,
-      destination_payment_method, notes, recurrence, installments, installment_number)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING ${columns}`,
+      destination_payment_method, notes, recurrence, installments, installment_number, card_id)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING ${columns}`,
   [userId, ...mutableValues(fields), fields.recurrence ?? null, fields.installments ?? null,
-    fields.installmentNumber ?? null]);
+    fields.installmentNumber ?? null, fields.cardId ?? null]);
   return itemFromRow(row);
 }
 
@@ -320,6 +335,17 @@ function createStore(sql) {
         return true;
       });
     },
+    cards: cardsStore((userId, operation) => sql.begin(async query => {
+      await lockCards(query, userId);
+      const steps = operation();
+      let next = steps.next();
+      while (!next.done) {
+        const [statement, values] = next.value;
+        let index = 0;
+        next = steps.next(await query.unsafe(statement.replace(/\?/g, () => '$' + ++index), values));
+      }
+      return next.value;
+    }), schema + '.', '(amount * 100)::bigint', saoPauloDate),
     transactions: {
       async list(userId, today = localDate()) {
         return sql.begin(async query => {
@@ -343,6 +369,10 @@ function createStore(sql) {
       },
       async create(userId, { receipt, ...fields }) {
         return sql.begin(async query => {
+          if (fields.cardId != null) {
+            await lockCards(query, userId);
+            await checkCard(query, userId, null, fields);
+          }
           await ensureReferences(query, userId, fields);
           let item;
           for (const row of transactionRows(fields)) {
@@ -360,18 +390,20 @@ function createStore(sql) {
       },
       async update(userId, id, body, maxAmount) {
         return sql.begin(async query => {
+          await lockCards(query, userId);
           const [row] = await query.unsafe(`SELECT ${columns}, ${receiptColumns} FROM ${schema}.transactions t
             ${joinReceipt} WHERE t.user_id=$1 AND t.id=$2 FOR UPDATE OF t`, [userId, id]);
           if (!row) return undefined;
           const current = itemFromRow(row);
           const fields = updateFields(current, body, maxAmount);
           if (!fields) return null;
+          await checkCard(query, userId, current, fields);
           const { receipt, ...values } = fields;
           await ensureReferences(query, userId, values);
           const [updated] = await query.unsafe(`UPDATE ${schema}.transactions AS t SET type=$3, category=$4,
             amount=$5,date=$6,description=$7,payment_method=$8,status=$9,
-            destination_payment_method=$10,notes=$11,updated_at=now()
-            WHERE user_id=$1 AND id=$2 RETURNING ${columns}`, [userId, id, ...mutableValues(values)]);
+            destination_payment_method=$10,notes=$11,card_id=$12,updated_at=now()
+            WHERE user_id=$1 AND id=$2 RETURNING ${columns}`, [userId, id, ...mutableValues(values), values.cardId ?? null]);
           const item = itemFromRow(updated);
           if (current.receipt) item.receipt = current.receipt;
           await saveReceipt(query, userId, item, receipt);

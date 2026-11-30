@@ -17,6 +17,8 @@
     { "source": "/api/auth/:action", "destination": "/api/index?__route=auth/:action" },
     { "source": "/api/user/profile", "destination": "/api/index?__route=user/profile" },
     { "source": "/api/user/account", "destination": "/api/index?__route=user/account" },
+    { "source": "/api/cards", "destination": "/api/index?__route=cards" },
+    { "source": "/api/cards/:id", "destination": "/api/index?__route=cards/:id" },
     { "source": "/api/transactions", "destination": "/api/index?__route=transactions" },
     { "source": "/api/transactions/:id", "destination": "/api/index?__route=transactions/:id" },
     { "source": "/api/transactions/:id/receipt", "destination": "/api/index?__route=transactions/:id/receipt" }

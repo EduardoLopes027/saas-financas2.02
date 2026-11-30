@@ -1916,11 +1916,20 @@ function render(focus){
     renderAccountGate(focus,authPreview);
     return;
   }
-  if(accountUser&&accountState!=='ready'&&visibleRoute!=='#configuracoes'){
+  if(accountUser&&accountState!=='ready'&&!['#configuracoes','#cartoes'].includes(visibleRoute)){
     main.innerHTML='<section class="card state-card"><h1 tabindex="-1">Lançamentos da conta</h1>'
       +(accountState==='error'?'<p role="alert">Não foi possível carregar os lançamentos.</p><button id="account-load-retry">Tentar novamente</button>':'<p role="status">Carregando lançamentos…</p>')+'</section>';
     main.querySelector('#account-load-retry')?.addEventListener('click',loadAccountTransactions);
     if(focus) main.querySelector('h1').focus();
+    return;
+  }
+  if(visibleRoute==='#cartoes'){
+    document.body.classList.remove('home-view');
+    document.querySelectorAll('nav a').forEach(link=>{
+      if(link.hash==='#cartoes') link.setAttribute('aria-current','page');
+      else link.removeAttribute('aria-current');
+    });
+    mountCards(focus);
     return;
   }
   if(visibleRoute==='#configuracoes'){

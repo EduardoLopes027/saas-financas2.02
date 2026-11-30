@@ -440,3 +440,17 @@
   border-color: #8e918f;
 }
 :is(.dark, [data-theme="dark"]) .auth-content button.auth-google:hover:not(:disabled) { background: #252526; }
+
+:is(.dark, [data-theme="dark"]) .cards-view-content {
+  --cards-surface: var(--theme-card);
+  --cards-field: var(--theme-field);
+  --cards-line: var(--theme-line);
+  --cards-accent: var(--theme-indigo);
+  --cards-on-accent: var(--theme-canvas);
+  --cards-tint: var(--theme-indigo-soft);
+  --cards-ink: var(--theme-ink);
+  --cards-muted: var(--theme-secondary);
+  --cards-good: var(--theme-emerald);
+  --cards-danger: var(--theme-rose-ink);
+  --cards-danger-fill: var(--theme-rose-soft);
+}
