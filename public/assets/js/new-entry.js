@@ -42,14 +42,15 @@ function entrySheetStatus(status,item){
 let entryEditor = null;
 
 function mountEntry(item = null, origin = null, asSheet = false){
-  const savedDraft = draft && draft.editId === item?.id ? draft : null;
+  const cardPurchase = !item && origin?.hash === '#cartoes';
+  const savedDraft = draft && draft.editId === item?.id && Boolean(draft.cardPurchase) === cardPurchase ? draft : null;
   const baseline = item ? {
     ...blankEntry(),
     editId:item.id, type:item.type, category:item.category, description:item.description, date:item.date,
     amount:formatEntryAmount(item.amount),
     paymentMethod:item.paymentMethod ?? '', destinationPaymentMethod:item.destinationPaymentMethod ?? '',
     cardId:item.cardId == null ? '' : String(item.cardId), status:item.status ?? '', notes:item.notes ?? '', receipt:item.receipt ?? null
-  } : blankEntry();
+  } : {...blankEntry(), ...(cardPurchase ? {paymentMethod:'Cartão de crédito'} : {})};
   const data = savedDraft ?? baseline;
   const sheet = asSheet ? document.createElement('dialog') : null;
   if(sheet){
@@ -68,7 +69,7 @@ function mountEntry(item = null, origin = null, asSheet = false){
   const primaryAction = `<button type="submit" value="list" class="entry-primary">${entryIcon('check')} ${item ? 'Salvar alterações' : 'Salvar Lançamento'}</button>`;
   root.innerHTML = `
     <div class="entry-intro">
-      <a data-entry-back href="#lancamentos">${entryIcon('arrow_back')} Voltar para Lançamentos</a>
+      <a data-entry-back href="${cardPurchase ? '#cartoes' : '#lancamentos'}">${entryIcon('arrow_back')} Voltar para ${cardPurchase ? 'Cartões' : 'Lançamentos'}</a>
       <h1 tabindex="-1"${sheet ? ' id="entry-sheet-title" autofocus' : ''}>${item ? 'Editar lançamento' : 'Novo Lançamento'}</h1>
       ${sheet ? '<button class="entry-sheet-close" type="button" data-entry-back aria-label="Fechar">' + entryIcon('close') + '</button>' : ''}
       <div class="entry-intro-details"><p>${item ? 'Altere os dados do lançamento selecionado e confira o impacto no saldo.' : 'Registre uma receita, despesa ou transferência e acompanhe o impacto no seu saldo.'}</p>
@@ -98,7 +99,7 @@ function mountEntry(item = null, origin = null, asSheet = false){
           ${sheet ? '' : dateField}
           <div class="entry-payment-field">${entryField('paymentMethod',sheet ? mobileLabel('<span data-entry-payment-label></span>','payment') : item && !item.paymentMethod && data.type !== 'Transferência' ? 'Conta / meio de pagamento' : 'Conta / meio de pagamento *',entrySelect('paymentMethod',paymentMethods,data.paymentMethod))}
           <small data-entry-text="payment-help"></small></div>
-          ${entryField('cardId','Cartão de crédito (opcional)','<select name="cardId" aria-describedby="entry-error-cardId"><option value="">Sem cartão vinculado</option></select><small>Somente despesas em aberto entram na fatura.</small>')}
+          ${entryField('cardId',cardPurchase ? 'Cartão de crédito *' : 'Cartão de crédito (opcional)','<select name="cardId" aria-describedby="entry-error-cardId"><option value="">' + (cardPurchase ? 'Selecione um cartão' : 'Sem cartão vinculado') + '</option></select><small>Somente despesas em aberto entram na fatura.</small>')}
           ${entryField('destinationPaymentMethod','Conta / meio de destino *',entrySelect('destinationPaymentMethod',paymentMethods,data.destinationPaymentMethod))}
           ${sheet ? dateField : ''}
           ${sheet ? entrySheetStatus(data.status,item) : entryField('status','Status',entrySelect('status',transactionStatuses,data.status,item && !item.status ? 'Não informado' : ''))}
@@ -333,6 +334,7 @@ function wireEntry(data,baseline,item,root,origin){
   const cardLabel = cardSelect.closest('label');
   const cardMessage = element.querySelector('#entry-error-cardId');
   const epochAtMount = accountEpoch;
+  const cardPurchase = !item && origin?.hash === '#cartoes';
   const eligibleForCard = () => field('kind').value === 'Despesa' && field('paymentMethod').value === 'Cartão de crédito' && !field('repeat').checked;
   if(data.cardId) cardSelect.add(new Option('Cartão vinculado',data.cardId,true,true));
   let cardQueryStarted = false;
@@ -341,6 +343,7 @@ function wireEntry(data,baseline,item,root,origin){
     const visible = eligibleForCard();
     cardLabel.hidden = !visible;
     cardSelect.disabled = !visible;
+    cardSelect.required = visible && cardPurchase;
     if(!visible || cardQueryStarted) return;
     cardQueryStarted = true;
     loadCards().then(({items})=>{
@@ -350,7 +353,7 @@ function wireEntry(data,baseline,item,root,origin){
       cardSelect.length = 1;
       for(const card of items){
         const id = String(card.id);
-        if((!card.active || card.isLocked) && id !== baseline.cardId) continue;
+        if(!canChargeCard(card) && id !== baseline.cardId) continue;
         cardSelect.add(new Option(card.name+' · •••• '+card.last4Digits,id));
       }
       if(selected && !Array.from(cardSelect.options).some(option=>option.value === selected))
@@ -385,7 +388,7 @@ function wireEntry(data,baseline,item,root,origin){
   function refresh(){
     updateCardField();
     if(!item && !statusExplicit) field('status').value = eligibleForCard() && cardSelect.value ? 'Pendente' : baseline.status;
-    draft = read();
+    draft = {...read(),cardPurchase};
     const cents = parseCents(draft.amount);
     const transfer = draft.type === 'Transferência';
     const paymentLabel = element.querySelector('[data-entry-payment-label]');
@@ -524,6 +527,7 @@ function wireEntry(data,baseline,item,root,origin){
       category:categories[current.type].includes(current.category) ? '' : 'Selecione uma categoria.',
       date:current.date && field('date').validity.valid ? '' : 'Informe uma data válida.',
       paymentMethod:!field('paymentMethod').required || paymentMethods.includes(current.paymentMethod) ? '' : 'Selecione um meio de pagamento.',
+      cardId:cardSelect.required && !current.cardId ? 'Selecione um cartão.' : '',
       destinationPaymentMethod:!transfer ? '' : !paymentMethods.includes(current.destinationPaymentMethod)
         ? 'Selecione o destino.' : current.destinationPaymentMethod === current.paymentMethod ? 'Escolha um destino diferente da origem.' : '',
       installments:current.split && cents < current.installments ? 'Informe pelo menos R$ 0,01 por parcela.'

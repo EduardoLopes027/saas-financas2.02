@@ -15,6 +15,7 @@ const resolveCardTheme = theme => {
 };
 const cardBrands = ['Mastercard','Visa','Elo','American Express','Hipercard','Outra'];
 const cardIconPaths = {
+  shopping_cart:'M2 3h3l3 12h11l3-8H6m3 13h.01m9 0h.01',
   credit_card:'M3 5h18v14H3zM3 10h18m-15 5h4',
   add_card:'M3 5h18v7M3 10h18M3 5v14h10m5-5v8m-4-4h8',
   receipt_long:'M5 3l2 2 2-2 2 2 2-2 2 2 2-2v16l-2 2-2-2-2 2-2-2-2 2-2-2zm3 6h6m-6 4h6m-6 4h4',
@@ -38,21 +39,56 @@ let demoCards = [
   {...cardDefault,id:2,name:'Inter Gold',brand:'Visa',last4Digits:'9104',creditLimit:'5000.00',currentInvoice:'1270.50',invoiceStatus:'open',closingDay:18,dueDay:25,cardTheme:'inter'}
 ];
 
+let nextDemoCardId = Math.max(...demoCards.map(card=>card.id)) + 1;
+const canChargeCard = card => card.active && !card.isLocked;
+
+function demoCardCycle(today, card){
+  const [year, month] = today.split('-').map(Number);
+  const day = (offset, value) => {
+    const end = new Date(Date.UTC(year,month + offset,0)).getUTCDate();
+    return new Date(Date.UTC(year,month - 1 + offset,Math.min(value,end))).toISOString().slice(0,10);
+  };
+  const lastClosed = today >= day(0,card.closingDay) ? 0 : -1;
+  const dueMonth = lastClosed + Number(card.dueDay <= card.closingDay);
+  const closed = today <= day(dueMonth,card.dueDay);
+  const endMonth = lastClosed + Number(!closed);
+  return {start:day(endMonth - 1,card.closingDay),end:day(endMonth,card.closingDay),closed};
+}
+
+const demoCardCents = amount => BigInt(String(amount).replace('.',''));
+const cardInstallmentAmount = (total,count,index) => Math.floor(total/count) + (index === 0 ? total%count : 0);
+
+function cardInstallmentDate(date,index,closingDay){
+  const installment = entryDateOffset(date,index);
+  const afterClosing = Number(date.slice(-2)) > closingDay;
+  return afterClosing && Number(installment.slice(-2)) <= closingDay
+    ? entryDateOffset(date,index,1) : installment;
+}
+
 async function loadCards(){
   if(appMode !== 'demo') return apiRequest('/api/cards');
-  const totals = {totalLimit:0,currentInvoice:0,availableLimit:0,activeCount:0};
+  let totalLimit = 0n, currentInvoice = 0n, availableLimit = 0n, activeCount = 0;
   const items = demoCards.map(card=>{
-    const limit = Number(card.creditLimit), invoice = Number(card.currentInvoice);
-    const available = Math.max(0,limit-invoice);
-    if(card.active){
-      totals.totalLimit += limit;
-      totals.currentInvoice += invoice;
-      totals.availableLimit += available;
-      totals.activeCount++;
+    const cycle = demoCardCycle(localCalendarDate(),card);
+    let used = demoCardCents(card.currentInvoice), invoice = used;
+    for(const entry of entries){
+      if(entry.cardId !== card.id || entry.status === 'Pago') continue;
+      used += BigInt(entry.amount);
+      if(entry.date > cycle.start && entry.date <= cycle.end) invoice += BigInt(entry.amount);
     }
-    return {...card,availableLimit:available,utilizedPercent:limit ? invoice/limit*100 : 0};
+    const limit = demoCardCents(card.creditLimit), available = limit - used;
+    if(card.active){
+      totalLimit += limit;
+      currentInvoice += invoice;
+      availableLimit += available;
+      activeCount++;
+    }
+    return {...card,currentInvoice:Number(invoice)/100,availableLimit:Number(available)/100,
+      utilizedPercent:limit ? Number(used)/Number(limit)*100 : 0,invoiceStatus:cycle.closed ? 'closed' : 'open'};
   });
-  return {items,summary:{...totals,utilizedPercent:totals.totalLimit ? totals.currentInvoice/totals.totalLimit*100 : 0}};
+  return {items,summary:{totalLimit:Number(totalLimit)/100,currentInvoice:Number(currentInvoice)/100,
+    availableLimit:Number(availableLimit)/100,activeCount,
+    utilizedPercent:totalLimit ? Number(totalLimit-availableLimit)/Number(totalLimit)*100 : 0}};
 }
 
 async function changeCard(id, method, body){
@@ -72,9 +108,12 @@ async function changeCard(id, method, body){
       backendMessage:details?.message || details?.error
     });
   }
-  if(method === 'DELETE') demoCards = demoCards.filter(card=>card.id !== id);
+  if(method === 'DELETE'){
+    demoCards = demoCards.filter(card=>card.id !== id);
+    entries = entries.map(entry=>entry.cardId === id ? {...entry,cardId:null} : entry);
+  }
   else if(id) demoCards = demoCards.map(card=>card.id === id ? {...card,...body} : card);
-  else demoCards.push({...cardDefault,...body,id:Math.max(0,...demoCards.map(card=>card.id))+1,currentInvoice:'0.00',invoiceStatus:'open'});
+  else demoCards.push({...cardDefault,...body,id:nextDemoCardId++,currentInvoice:'0.00',invoiceStatus:'open'});
 }
 
 function mountCards(focus){
@@ -84,7 +123,7 @@ function mountCards(focus){
     <section class="cards-view-content">
       <div class="cards-heading"><div><h1 tabindex="-1">Meus Cartões</h1>
         <p>Gerencie seus cartões de crédito, acompanhe faturas e controle seus limites.</p></div>
-        <button type="button" class="cards-primary" data-card-action="add">${cardIcon('add_card')} Cadastrar novo cartão</button>
+        <button type="button" class="cards-primary" data-card-action="add" aria-controls="cards-editor">${cardIcon('add_card')} Cadastrar novo cartão</button>
       </div>
       <div class="cards-kpis"></div>
       ${appMode === 'demo' ? '<p class="cards-demo">Dados fictícios para demonstração</p>' : ''}
@@ -98,9 +137,45 @@ function mountCards(focus){
               `<button type="button" data-filter="${value}" aria-pressed="${value === filter}">${label}</button>`).join('')}
           </div>
           <div class="cards-list"></div>
+          <div class="cards-purchase">
+            ${cardIcon('shopping_cart')}
+            <strong>Novo lançamento no cartão</strong>
+            <span>Registre uma nova compra à vista ou parcelada em um dos seus cartões cadastrados.</span>
+            <button type="button" class="cards-primary" data-card-action="purchase" aria-controls="cards-purchase-form" aria-expanded="false">${cardIcon('add')} Lançar compra</button>
+          </div>
         </section>
-        <form class="cards-editor" aria-labelledby="cards-editor-title">
-          <h2 id="cards-editor-title" tabindex="-1">${cardIcon('credit_card')} <span>Cadastrar cartão</span></h2>
+        <form id="cards-purchase-form" class="cards-editor cards-purchase-form" aria-labelledby="cards-purchase-title" hidden>
+          <div class="cards-editor-heading cards-purchase-heading">
+            ${cardIcon('receipt_long')}
+            <div><h2 id="cards-purchase-title">Lançar no Cartão</h2><p>Registre compras à vista ou parceladas.</p></div>
+            <button type="button" class="cards-editor-close" data-card-action="close-purchase" aria-label="Fechar formulário de compra">×</button>
+          </div>
+          <fieldset>
+            <label>Descrição da compra<input name="description" required maxlength="80" placeholder="Ex: Supermercado, iFood, Amazon..."></label>
+            <div class="cards-form-pair">
+              <label>Cartão selecionado<select name="cardId" required aria-describedby="cards-purchase-hint"></select></label>
+              <label>Categoria<select name="category" required><option value="">Selecione</option>${options(categories.Despesa,'')}</select></label>
+            </div>
+            <p id="cards-purchase-hint"></p>
+            <label>Valor total da compra<input name="amount" required inputmode="numeric" maxlength="24" placeholder="R$ 0,00"></label>
+            <div class="cards-alert cards-installment-summary">
+              <div><strong>Parcelamento</strong><output></output></div>
+              <p>As parcelas serão lançadas automaticamente nas próximas faturas.</p>
+            </div>
+            <div class="cards-form-pair">
+              <label>Parcelas<select name="installments">${Array.from({length:12},(_,i)=>`<option value="${i+1}">${i+1}x (${i ? 'Parcelado' : 'À vista'})</option>`).join('')}</select></label>
+              <label>Data da compra<input name="date" type="date" min="0001-01-01" max="9999-12-31" required></label>
+            </div>
+            <button type="submit" class="cards-primary" data-purchase-submit disabled>${cardIcon('check_circle')} Lançar na Fatura</button>
+            <button type="button" data-card-action="clear-purchase">Limpar campos</button>
+          </fieldset>
+          <p class="cards-error" role="alert"></p>
+        </form>
+        <form id="cards-editor" class="cards-editor" aria-labelledby="cards-editor-title" hidden>
+          <div class="cards-editor-heading">
+            <h2 id="cards-editor-title">${cardIcon('credit_card')} <span>Cadastrar cartão</span></h2>
+            <button type="button" class="cards-editor-close" data-card-action="close" aria-label="Fechar formulário">×</button>
+          </div>
           <fieldset>
             <label>Nome / apelido do cartão<input name="name" required maxlength="60" placeholder="Ex. Cartão principal"></label>
             <div class="cards-form-pair">
@@ -135,16 +210,77 @@ function mountCards(focus){
   const root = main.firstElementChild;
   const find = selector => root.querySelector(selector);
   const current = () => root.isConnected && accountEpoch === epoch;
-  const editor = find('.cards-editor');
+  const editor = find('#cards-editor');
   const fields = editor.elements;
+  const purchase = find('#cards-purchase-form');
+  const purchaseTrigger = find('[data-card-action="purchase"]');
+  const purchaseClose = purchase.querySelector('[data-card-action="close-purchase"]');
+  const purchaseFields = purchase.elements;
+  const purchaseControls = purchase.querySelector('fieldset');
+  const purchaseError = purchase.querySelector('.cards-error');
+  const purchaseSubmit = find('[data-purchase-submit]');
+  const purchaseHint = find('#cards-purchase-hint');
   const editorTitle = find('#cards-editor-title');
+  const editorClose = editor.querySelector('.cards-editor-close');
+  const collection = find('.cards-collection');
+  let editorTrigger;
   const notice = find('.cards-notice');
   const retry = find('[data-card-action="retry"]');
-  const error = find('.cards-error');
+  const error = editor.querySelector('.cards-error');
+  function updateInstallments(){
+    const cents = parseCents(purchaseFields.amount.value) ?? 0;
+    const count = Number(purchaseFields.installments.value);
+    const first = cardInstallmentAmount(cents,count,0);
+    const last = cardInstallmentAmount(cents,count,count-1);
+    purchase.querySelector('output').value = count === 1 ? '1x de '+format(first)+' à vista'
+      : first === last ? count+'x de '+format(first)+' sem juros'
+      : '1x de '+format(first)+' + '+(count-1)+'x de '+format(last)+' sem juros';
+  }
+  function resetPurchase(){
+    purchase.reset();
+    purchaseFields.date.value = localCalendarDate();
+    purchaseError.textContent = '';
+    updateInstallments();
+  }
+  function showPanel(panel, field){
+    panel.hidden = false;
+    field.focus({preventScroll:true});
+    if(panel.offsetTop > collection.offsetTop){
+      const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
+      panel.scrollIntoView({behavior,block:'start'});
+    }
+  }
+  function openPurchase(){
+    closeEditor(false);
+    if(purchase.hidden) resetPurchase();
+    purchaseTrigger.setAttribute('aria-expanded','true');
+    showPanel(purchase,purchaseFields.description);
+  }
+  function closePurchase(restoreFocus = true){
+    if(purchase.hidden) return;
+    purchase.hidden = true;
+    purchaseTrigger.setAttribute('aria-expanded','false');
+    if(restoreFocus) purchaseTrigger.focus();
+  }
+  function updatePurchaseCards(){
+    const select = purchaseFields.cardId;
+    const selected = select.value;
+    select.replaceChildren(new Option('Selecione',''));
+    for(const card of items.filter(card=>card.active)){
+      const option = new Option(card.name+' · •••• '+card.last4Digits+(card.isLocked ? ' (bloqueado)' : ''),String(card.id));
+      option.disabled = card.isLocked;
+      select.add(option);
+    }
+    if([...select.options].some(option=>option.value === selected && !option.disabled)) select.value = selected;
+    const available = items.some(canChargeCard);
+    purchaseSubmit.disabled = !available;
+    purchaseHint.textContent = available ? '' : items.length
+      ? 'Ative ou desbloqueie um cartão para lançar uma compra.' : 'Cadastre um cartão para lançar uma compra.';
+  }
   const limitCents = () => Number(fields.creditLimit.value.replace(/\D/g,''));
   const updateAlert = () => {
     const percent = Number(fields.limitAlertPercent.value);
-    find('.cards-alert output').value = percent+'% ('+format(Math.round(limitCents()*percent/100))+')';
+    editor.querySelector('.cards-alert output').value = percent+'% ('+format(Math.round(limitCents()*percent/100))+')';
   };
   const preview = find('.cards-preview');
   function updatePreview(){
@@ -155,7 +291,11 @@ function mountCards(focus){
       cardTheme: fields.cardTheme.value
     },accountName());
   }
-  function edit(card = null, target){
+  function openEditor(card, target, trigger){
+    const tile = trigger.closest('[data-id]');
+    editorTrigger = tile
+      ? `[data-id="${tile.dataset.id}"] [data-card-action="${trigger.dataset.cardAction}"]`
+      : '.cards-heading [data-card-action="add"]';
     editing = card;
     editorTitle.querySelector('span:last-child').textContent = card ? 'Editar cartão' : 'Cadastrar cartão';
     const values = card ?? cardDefault;
@@ -174,14 +314,23 @@ function mountCards(focus){
     error.textContent = '';
     updateAlert();
     updatePreview();
-    if(target) fields[target].focus();
+    closePurchase(false);
+    showPanel(editor,fields[target]);
+  }
+  function focusEditorTrigger(selector){
+    (find(selector) ?? find('.cards-heading [data-card-action="add"]')).focus();
+  }
+  function closeEditor(restoreFocus = true){
+    if(editor.hidden) return;
+    editor.hidden = true;
+    editing = null;
+    if(restoreFocus) focusEditorTrigger(editorTrigger);
   }
   function renderList(){
     const visible = items.filter(card=>filter === 'all' || card.invoiceStatus === filter);
     const list = find('.cards-list');
     list.innerHTML = visible.map(card=>cardTile(card,accountName())).join('')
-      + (visible.length ? '' : '<p class="cards-empty">Nenhum cartão neste filtro.</p>')
-      + '<button type="button" class="cards-add-tile" data-card-action="add">'+cardIcon('add')+'<strong>Cadastrar novo cartão</strong><span>Adicione cartões físicos ou virtuais para acompanhar limites e faturas.</span></button>';
+      + (visible.length ? '' : '<p class="cards-empty">Nenhum cartão neste filtro.</p>');
   }
   function renderSummary(summary){
     const metrics = [
@@ -201,6 +350,7 @@ function mountCards(focus){
       const data = await loadCards();
       if(!current()) return;
       items = data.items;
+      updatePurchaseCards();
       renderSummary(data.summary);
       renderList();
       notice.textContent = '';
@@ -212,7 +362,9 @@ function mountCards(focus){
   }
   async function mutate(id, method, data, action, success){
     if(busy) return;
+    const focusAfterSave = action === 'salvar o cartão' ? editorTrigger : null;
     busy = true;
+    editorClose.disabled = true;
     root.setAttribute('aria-busy','true');
     editor.querySelector('fieldset').disabled = true;
     error.textContent = '';
@@ -223,17 +375,111 @@ function mountCards(focus){
       await refresh();
       if(current() && !retry.hidden) notice.textContent = 'Alteração salva. '+notice.textContent;
       else if(current()) notice.textContent = 'Alteração salva.';
-      if(current() && id) (find(`[data-id="${id}"] [data-card-action]`) ?? editorTitle).focus();
+      if(current() && focusAfterSave) focusEditorTrigger(focusAfterSave);
+      else if(current() && id) (find(`[data-id="${id}"] [data-card-action]`) ?? find('.cards-heading [data-card-action="add"]')).focus();
     }catch(failure){
       if(current()) (action === 'salvar o cartão' ? error : notice).textContent = cardsFailure(failure,action);
     }finally{
       busy = false;
       if(current()){
         root.removeAttribute('aria-busy');
+        editorClose.disabled = false;
         editor.querySelector('fieldset').disabled = false;
       }
     }
   }
+
+  purchase.addEventListener('input',event=>{
+    purchaseError.textContent = '';
+    if(event.target === purchaseFields.amount){
+      const cents = parseCents(event.target.value);
+      if(cents !== null) event.target.value = 'R$ '+formatEntryAmount(cents);
+    }
+    updateInstallments();
+  });
+  purchase.addEventListener('submit',async event=>{
+    event.preventDefault();
+    if(busy || purchase.hidden) return;
+    const values = new FormData(purchase);
+    const cardId = Number(values.get('cardId'));
+    const amount = parseCents(values.get('amount'));
+    const installments = Number(values.get('installments'));
+    const date = values.get('date');
+    const description = values.get('description').trim();
+    const category = values.get('category');
+    function reject(message,field){
+      purchaseError.textContent = message;
+      purchaseFields[field].focus();
+    }
+    const card = items.find(item=>Number(item.id) === cardId && canChargeCard(item));
+    if(!card) return reject('Selecione um cartão ativo e desbloqueado.','cardId');
+    if(!description) return reject('Informe a descrição da compra.','description');
+    if(!categories.Despesa.includes(category)) return reject('Selecione uma categoria de despesa.','category');
+    if(!Number.isInteger(installments) || installments < 1 || installments > 12) return reject('Escolha entre 1 e 12 parcelas.','installments');
+    if(amount === null || amount < installments) return reject('Informe pelo menos R$ 0,01 por parcela.','amount');
+    if(!date || cardInstallmentDate(date,installments-1,card.closingDay).startsWith('+')) return reject('Informe uma data válida para todas as parcelas.','date');
+    const record = {type:'Despesa',paymentMethod:'Cartão de crédito',status:'Pendente',
+      cardId,amount,installments,date,description,category};
+    busy = true;
+    purchaseControls.disabled = true;
+    purchaseClose.disabled = true;
+    purchaseError.textContent = '';
+    root.setAttribute('aria-busy','true');
+    notice.textContent = 'Lançando compra…';
+    try{
+      let listReady = true;
+      if(appMode === 'demo'){
+        if(scenario.value === 'empty'){entries = [];scenario.value = 'normal';}
+        const batch = demoBatch(record);
+        if(installments > 1) batch.forEach((entry,index)=>{
+          entry.amount = cardInstallmentAmount(amount,installments,index);
+          entry.date = cardInstallmentDate(date,index,card.closingDay);
+          entry.description = description+' ('+(index+1)+'/'+installments+')';
+        });
+        entries.push(...batch);
+      }else{
+        const payload = await apiRequest('/api/transactions',record);
+        if(accountEpoch !== epoch) return;
+        const batch = (payload?.items ?? [payload?.item]).filter(Boolean).map(requireTransaction);
+        const saved = new Map(batch.map(item=>[item.id,item]));
+        entries = entries.filter(item=>!saved.has(item.id)).concat(batch.filter(item=>!deletingTransactionIds.has(item.id)));
+        if(batch.length < installments){
+          try{
+            const list = await apiRequest('/api/transactions');
+            if(accountEpoch !== epoch) return;
+            entries = list.items.map(requireTransaction).filter(item=>!deletingTransactionIds.has(item.id));
+          }catch(failure){
+            if(accountEpoch !== epoch) return;
+            if(failure.status === 401){expireAccount();return;}
+            listReady = false;
+          }
+        }
+      }
+      if(!current()){
+        if(location.hash === '#lancamentos' || location.hash === '#painel' || !location.hash) render(false);
+        return;
+      }
+      closePurchase();
+      await refresh();
+      if(!current()) return;
+      notice.textContent = 'Compra lançada.'+(retry.hidden ? '' : ' '+notice.textContent)
+        +(listReady ? '' : ' A lista de lançamentos ainda não pôde ser atualizada.');
+    }catch(failure){
+      if(accountEpoch === epoch && failure.status === 401){expireAccount();return;}
+      if(!current()) return;
+      notice.textContent = '';
+      purchaseError.textContent = failure.status === 409 ? 'Cartão indisponível. Selecione outro cartão.'
+        : failure.status === 400 ? 'Confira os dados da compra e tente novamente.'
+        : 'Não foi possível confirmar a compra. Confira os lançamentos antes de reenviar.';
+    }finally{
+      busy = false;
+      if(current()){
+        purchaseControls.disabled = false;
+        purchaseClose.disabled = false;
+        root.removeAttribute('aria-busy');
+      }
+    }
+  });
 
   fields.creditLimit.addEventListener('input',()=>{
     fields.creditLimit.setCustomValidity('');
@@ -246,6 +492,7 @@ function mountCards(focus){
   });
   editor.addEventListener('submit',event=>{
     event.preventDefault();
+    if(editor.hidden || busy) return;
     const cents = limitCents();
     if(!Number.isSafeInteger(cents) || cents <= 0 || cents > 999999999999){
       fields.creditLimit.setCustomValidity('Informe um limite entre R$ 0,01 e R$ 9.999.999.999,99.');
@@ -270,7 +517,7 @@ function mountCards(focus){
     if(editing && selectedTheme === resolveCardTheme(editing.cardTheme)){
       delete payload.cardTheme;
     }
-    mutate(editing ? Number(editing.id) : null,editing ? 'PATCH' : 'POST',payload,'salvar o cartão',()=>edit());
+    mutate(editing ? Number(editing.id) : null,editing ? 'PATCH' : 'POST',payload,'salvar o cartão',()=>closeEditor(false));
   });
   root.addEventListener('click',event=>{
     const button = event.target.closest('button');
@@ -283,11 +530,17 @@ function mountCards(focus){
     }
     const action = button.dataset.cardAction;
     if(action === 'retry') return void refresh();
-    if(action === 'add') return edit(null,'name');
-    if(action === 'reset') return edit(null,'name');
+    if(action === 'purchase') return openPurchase();
+    if(action === 'close-purchase') return closePurchase();
+    if(action === 'clear-purchase'){
+      resetPurchase();
+      return purchaseFields.description.focus();
+    }
+    if(action === 'add') return openEditor(null,'name',button);
+    if(action === 'reset' || action === 'close') return closeEditor();
     const card = items.find(item=>Number(item.id) === Number(button.closest('[data-id]')?.dataset.id));
     if(!card) return;
-    if(action === 'edit' || action === 'limit') return edit(card,action === 'edit' ? 'name' : 'creditLimit');
+    if(action === 'edit' || action === 'limit') return openEditor(card,action === 'edit' ? 'name' : 'creditLimit',button);
     if(action === 'lock') return void mutate(card.id,'PATCH',{isLocked:!card.isLocked},'alterar o bloqueio',()=>{
       if(editing?.id === card.id) editing = {...editing,isLocked:!card.isLocked};
     });
@@ -296,13 +549,13 @@ function mountCards(focus){
       dialog.returnValue = '';
       dialog.addEventListener('close',()=>{
         if(current() && dialog.returnValue === 'delete') mutate(card.id,'DELETE',undefined,'excluir o cartão',()=>{
-          if(editing?.id === card.id) edit();
+          if(editing?.id === card.id) closeEditor(false);
         });
       },{once:true});
       dialog.showModal();
     }
   });
-  edit();
+  resetPurchase();
   refresh();
   if(focus) find('h1').focus();
 }

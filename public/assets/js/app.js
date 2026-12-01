@@ -1843,7 +1843,7 @@ function restoreEntryOrigin(){
   render(false);
   const filterToggle = main.querySelector('.transactions-filter-toggle');
   if(filterToggle && origin.filtersExpanded) filterToggle.setAttribute('aria-expanded','true');
-  if(notice && origin.hash === '#painel'){
+  if(notice && ['#painel','#cartoes'].includes(origin.hash)){
     const toast = document.createElement('p');
     toast.className = 'entry-toast';
     toast.setAttribute('role','status');
@@ -1930,6 +1930,10 @@ function render(focus){
       else link.removeAttribute('aria-current');
     });
     mountCards(focus);
+    if(showSheet){
+      window.scrollTo(0,origin.scroll ?? 0);
+      mountEntry(item,origin,true);
+    }
     return;
   }
   if(visibleRoute==='#configuracoes'){

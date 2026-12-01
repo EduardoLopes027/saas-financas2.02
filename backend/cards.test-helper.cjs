@@ -91,6 +91,35 @@ async function checkCardsApi(api, owner, other, checkUnscopedAccess) {
   const afterDelete = await checked(await call('transactions', 'GET', owner), 200);
   assert.equal(afterDelete.items.length, listed.items.length);
   assert.ok(afterDelete.items.every(row => row.cardId !== cardId));
+
+  const { item: cycleCard } = await checked(await call('cards', 'POST', owner, {
+    ...fields, closingDay: 30, dueDay: 8,
+  }), 201);
+  const purchase = { ...charge, cardId: cycleCard.id, date: '2028-01-31', amount: 1001 };
+  await checked(await call('transactions', 'POST', owner, { ...purchase, installments: 13 }), 400);
+  const description = 'a'.repeat(80);
+  const { item: anchored } = await checked(await call('transactions', 'POST', owner, { ...purchase, description }), 201);
+  const { item: single } = await checked(await call('transactions', 'POST', owner, {
+    ...purchase, date: '2028-01-30', description: 'À vista', installments: 1,
+  }), 201);
+  assert.equal(single.description, 'À vista');
+  assert.equal(single.date, '2028-01-30');
+  const { items: purchases } = await checked(await call('transactions', 'GET', owner), 200);
+  assert.deepEqual(purchases.filter(row => row.cardId === cycleCard.id && row.installments === 3)
+    .reverse().map(({ date, amount, description }) => [date, amount, description]), [
+    ['2028-01-31', 335, description + ' (1/3)'],
+    ['2028-03-01', 333, description + ' (2/3)'],
+    ['2028-03-31', 333, description + ' (3/3)'],
+  ]);
+  const { item: editedPurchase } = await checked(await call('transactions/' + anchored.id, 'PATCH', owner, { notes: 'Teste' }), 200);
+  assert.equal(editedPurchase.description, description + ' (1/3)');
+  const { item: twelve } = await checked(await call('transactions', 'POST', owner, {
+    ...purchase, date: '2028-01-30', description: 'Compra no fechamento', installments: 12,
+  }), 201);
+  assert.equal(twelve.description, 'Compra no fechamento (1/12)');
+  const { items: onClosing } = await checked(await call('transactions', 'GET', owner), 200);
+  assert.deepEqual(onClosing.filter(row => row.cardId === cycleCard.id && row.installments === 12)
+    .reverse().slice(0, 3).map(row => row.date), ['2028-01-30', '2028-02-29', '2028-03-30']);
 }
 
 module.exports = { checkCardsApi };

@@ -15,9 +15,10 @@ async function lockCards(query, userId) {
 
 async function checkCard(query, userId, previous, fields) {
   if (!needsCardCheck(previous, fields)) return;
-  const [card] = await query.unsafe(`SELECT id FROM ${schema}.cards
+  const [card] = await query.unsafe(`SELECT closing_day FROM ${schema}.cards
     WHERE user_id = $1 AND id = $2 AND active AND NOT is_locked`, [userId, fields.cardId]);
   if (!card) throw new CardUnavailableError();
+  return card;
 }
 const columns = `t.id, t.type, t.category, (t.amount * 100)::bigint AS amount, t.date::text AS date,
   t.description, t.payment_method AS "paymentMethod", t.status,
@@ -369,13 +370,14 @@ function createStore(sql) {
       },
       async create(userId, { receipt, ...fields }) {
         return sql.begin(async query => {
+          let card;
           if (fields.cardId != null) {
             await lockCards(query, userId);
-            await checkCard(query, userId, null, fields);
+            card = await checkCard(query, userId, null, fields);
           }
           await ensureReferences(query, userId, fields);
           let item;
-          for (const row of transactionRows(fields)) {
+          for (const row of transactionRows(fields, card?.closing_day)) {
             const inserted = await insertItem(query, userId, row);
             item ??= inserted;
           }

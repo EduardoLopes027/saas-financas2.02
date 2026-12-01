@@ -169,12 +169,19 @@ test('parcelas são exatas, ancoradas na data original e gravadas juntas', t => 
     type: 'Despesa', category: 'Moradia', amount: Number.MAX_SAFE_INTEGER,
     date: '2028-01-31', installments: 3, status: 'Pendente',
   });
+  const card = store.cards.create(1, {
+    name: 'Cartão teste', brand: 'Visa', last4Digits: '0042', creditLimit: '500.00',
+    closingDay: 30, dueDay: 8,
+  });
+  const cardPurchase = { ...fields, amount: 1001, cardId: card.id, paymentMethod: 'Cartão de crédito' };
   db.exec(`
     CREATE TRIGGER reject_second BEFORE INSERT ON transactions WHEN NEW.installment_number = 2
     BEGIN SELECT RAISE(ABORT, 'falha de teste'); END;
   `);
   assert.throws(() => store.create(1, fields), /falha de teste/);
+  assert.throws(() => store.create(1, cardPurchase), /falha de teste/);
   assert.deepEqual(store.list(1), []);
+  assert.equal(store.cards.list(1).summary.availableLimit, '500.00');
   db.exec('DROP TRIGGER reject_second');
   const first = store.create(1, fields);
   const items = store.list(1).reverse();

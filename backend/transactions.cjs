@@ -61,7 +61,7 @@ function transactionFields(body) {
         : destinationPaymentMethod != null)
       || (notes != null && (typeof notes !== 'string' || notes.length > 2000))
       || (recurrence != null && !recurrences.has(recurrence))
-      || !Number.isInteger(installments) || installments < 1 || installments > 48
+      || !Number.isInteger(installments) || installments < 1 || installments > (cardId == null ? 48 : 12)
       || (cardId != null && (!Number.isInteger(cardId) || cardId < 1 || cardId > 2147483647
         || type !== 'Despesa' || paymentMethod !== 'Cartão de crédito' || recurrence != null))
       || amount < installments || (recurrence != null && installments > 1)
@@ -104,7 +104,7 @@ function localDate() {
     .map((part, index) => String(part).padStart(index === 0 ? 4 : 2, '0')).join('-');
 }
 
-function* transactionRows(fields) {
+function* transactionRows(fields, closingDay) {
   if (!(fields.installments > 1)) {
     yield fields;
     return;
@@ -113,11 +113,21 @@ function* transactionRows(fields) {
   const count = BigInt(fields.installments);
   const base = Number(total / count);
   const remainder = Number(total % count);
+  const cardPurchase = fields.cardId != null;
+  const afterClosing = cardPurchase && Number(fields.date.slice(-2)) > closingDay;
   for (let index = 0; index < fields.installments; index++) {
+    let date = occurrenceDate(fields.date, 'Mensal', index);
+    if (afterClosing && Number(date.slice(-2)) <= closingDay) {
+      // A short month clamped the anchor to its closing date. Keep the installment in the following cycle.
+      const nextDay = new Date(date);
+      nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+      date = nextDay.toISOString().slice(0, 10);
+    }
     yield {
       ...fields,
-      amount: base + Number(index < remainder),
-      date: occurrenceDate(fields.date, 'Mensal', index),
+      amount: base + (cardPurchase ? (index === 0 ? remainder : 0) : Number(index < remainder)),
+      date,
+      description: cardPurchase ? fields.description + ` (${index + 1}/${fields.installments})` : fields.description,
       installmentNumber: index + 1,
     };
   }
@@ -140,8 +150,14 @@ function updateFields(current, body, maxAmount) {
     merged.cardId = null;
   }
   if (merged.cardId != null && current.recurrence) return null;
+  const savedDescription = merged.description;
+  if (savedDescription === current.description && savedDescription?.length > 80 && current.installmentNumber != null) {
+    const suffix = ` (${current.installmentNumber}/${current.installments})`;
+    if (savedDescription.endsWith(suffix)) merged.description = savedDescription.slice(0, -suffix.length);
+  }
   const fields = transactionFields(merged);
   if (!fields || fields.amount > maxAmount) return null;
+  if (merged.description !== savedDescription) fields.description = savedDescription;
   if (body.receipt === null) fields.receipt = null;
   return fields;
 }
@@ -256,11 +272,12 @@ function transactionStore(db) {
   `);
   const advanceRule = db.prepare('UPDATE transaction_recurrences SET next_index = ?, next_date = ? WHERE id = ?');
 
-  const usableCard = db.prepare('SELECT id FROM cards WHERE user_id = ? AND id = ? AND is_locked = 0 AND active = 1');
+  const usableCard = db.prepare('SELECT closing_day FROM cards WHERE user_id = ? AND id = ? AND is_locked = 0 AND active = 1');
   function checkCard(userId, previous, fields) {
-    if (needsCardCheck(previous, fields) && !usableCard.get(userId, fields.cardId)) {
-      throw new CardUnavailableError();
-    }
+    if (!needsCardCheck(previous, fields)) return;
+    const card = usableCard.get(userId, fields.cardId);
+    if (!card) throw new CardUnavailableError();
+    return card;
   }
 
   function insertItem(userId, fields) {
@@ -322,9 +339,9 @@ function transactionStore(db) {
     },
     create(userId, { receipt, ...fields }) {
       return atomic(() => {
-        checkCard(userId, null, fields);
+        const card = checkCard(userId, null, fields);
         let item;
-        for (const row of transactionRows(fields)) {
+        for (const row of transactionRows(fields, card?.closing_day)) {
           const inserted = insertItem(userId, row);
           item ??= inserted;
         }
