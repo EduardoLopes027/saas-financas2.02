@@ -230,6 +230,7 @@ function demoBatch(record,file){
   const batch = Array.from({length:count},(_,index)=>({
     ...fields, id:nextId + index, date:entryDateOffset(record.date,index),
     amount:installmentAmount(record.amount,count,index),
+    ...(count > 1 && record.cardId != null ? {installmentGroupId:'demo-'+nextId} : {}),
     ...(count > 1 ? {installmentNumber:index+1} : {})
   }));
   if(file) batch[0].receipt = {name:file.name,mimeType:file.type,size:file.size,file};

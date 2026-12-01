@@ -498,9 +498,31 @@ function transactionDeleteNotice(text, error = false){
   notice.textContent = text;
 }
 
+function cardInstallment(item){
+  if(item.type !== 'Despesa' || (item.paymentMethod && item.paymentMethod !== 'Cartão de crédito')) return null;
+  const group = item.installmentGroupId;
+  const suffix = /\s*\((\d+)\/(\d+)\)\s*$/.exec(item.description);
+  const number = Number(item.installmentNumber ?? suffix?.[1]);
+  const count = Number(item.installments ?? suffix?.[2]);
+  if(!Number.isInteger(number) || !Number.isInteger(count) || count < 2 || number < 1 || number > count) return null;
+  if(group == null && !suffix && item.cardId == null) return null;
+  return {group,number,count};
+}
+
 async function deleteTransaction(dialog, button){
   const id = Number(button.dataset.deleteId);
-  if(!entries.some(item => item.id === id) || deletingTransactionIds.has(id)) return;
+  const item = entries.find(entry => entry.id === id);
+  if(!item || deletingTransactionIds.has(id)) return;
+  const scopeField = dialog.querySelector('.transactions-delete-scope');
+  const scope = scopeField.hidden ? 'single' : scopeField.querySelector(':checked').value;
+  const series = cardInstallment(item);
+  const knownIds = new Set([id]);
+  if(scope !== 'single' && series?.group != null){
+    for(const entry of entries){
+      const part = cardInstallment(entry);
+      if(part?.group === series.group && (scope === 'all' || part.number >= series.number)) knownIds.add(entry.id);
+    }
+  }
   const epoch = accountEpoch;
   const row = button.closest('tr');
   const nextButton = (row.nextElementSibling ?? row.previousElementSibling)?.querySelector('.transactions-delete');
@@ -508,34 +530,63 @@ async function deleteTransaction(dialog, button){
   const confirmationLabel = confirmation.querySelector('span');
   const cancel = dialog.querySelector('[data-delete-cancel]');
   const alert = dialog.querySelector('.transactions-delete-error');
-  deletingTransactionIds.add(id);
+  knownIds.forEach(entryId=>deletingTransactionIds.add(entryId));
   confirmation.disabled = true;
   cancel.disabled = true;
+  scopeField.disabled = true;
   dialog.setAttribute('aria-busy','true');
   confirmationLabel.textContent = 'Excluindo…';
   alert.textContent = '';
 
   let alreadyUnavailable = false;
+  let listUnavailable = false;
+  let removedIds = knownIds;
   try{
-    if(appMode !== 'demo') await apiRequest('/api/transactions/' + id, undefined, 'DELETE');
+    if(appMode !== 'demo'){
+      const path = '/api/transactions/' + id + (scope === 'single' ? '' : '?scope=' + scope);
+      const result = await apiRequest(path, undefined, 'DELETE');
+      if(epoch !== accountEpoch) return;
+      if(scope !== 'single'){
+        if(Array.isArray(result?.deletedIds) && result.deletedIds.includes(id) && result.deletedIds.every(Number.isSafeInteger)){
+          removedIds = new Set(result.deletedIds);
+        }else{
+          try{
+            const list = await apiRequest('/api/transactions');
+            if(epoch !== accountEpoch) return;
+            const pending = new Set([...deletingTransactionIds].filter(entryId=>!knownIds.has(entryId)));
+            entries = list.items.map(requireTransaction).filter(entry=>!pending.has(entry.id));
+            removedIds = new Set([id]);
+          }catch(error){
+            if(epoch !== accountEpoch) return;
+            if(error.status === 401){expireAccount();return;}
+            listUnavailable = true;
+          }
+        }
+      }
+    }
   }catch(error){
     if(epoch !== accountEpoch) return;
     if(error.status === 401){expireAccount();return;}
     if(error.status !== 404){
       dialog.removeAttribute('aria-busy');
-      alert.textContent = 'Não foi possível excluir o lançamento. Tente novamente.';
+      const groupUnavailable = scope !== 'single' && error.status === 409 && error.code === 'installment_group_unavailable';
+      alert.textContent = groupUnavailable
+        ? 'Não foi possível identificar a série de parcelas. Para excluir a parcela selecionada, escolha “Excluir somente esta parcela”.'
+        : 'Não foi possível excluir o lançamento. Tente novamente.';
       confirmation.disabled = false;
       cancel.disabled = false;
+      scopeField.disabled = false;
       confirmationLabel.textContent = 'Sim, excluir';
-      confirmation.focus();
+      (groupUnavailable ? scopeField.querySelector('[value="single"]') : confirmation).focus();
       return;
     }
     alreadyUnavailable = true;
+    removedIds = new Set([id]);
   }finally{
-    deletingTransactionIds.delete(id);
+    if(epoch === accountEpoch) knownIds.forEach(entryId=>deletingTransactionIds.delete(entryId));
   }
   if(epoch !== accountEpoch) return;
-  entries = entries.filter(entry => entry.id !== id);
+  entries = entries.filter(entry => !removedIds.has(entry.id));
   if(!dialog.isConnected) return;
 
   dialog.close();
@@ -558,7 +609,9 @@ async function deleteTransaction(dialog, button){
       ?? main.querySelector('#transactions-query');
     target?.focus({preventScroll:true});
   }
-  transactionDeleteNotice(alreadyUnavailable ? 'O lançamento já estava indisponível.' : 'Lançamento excluído.');
+  transactionDeleteNotice(alreadyUnavailable ? 'O lançamento já estava indisponível.'
+    : listUnavailable ? 'Exclusão concluída. Não foi possível confirmar se a lista está atualizada.'
+    : scope === 'single' ? 'Lançamento excluído.' : 'Parcelas excluídas.',listUnavailable);
 }
 
 function confirmTransactionDeletion(button, dialog){
@@ -574,6 +627,13 @@ function confirmTransactionDeletion(button, dialog){
   dialog.querySelector('#transactions-delete-description').textContent =
     'Tem certeza que deseja excluir o lançamento “' + item.description + '” de ' + date + '? Essa ação não poderá ser desfeita.';
   dialog.querySelector('[data-delete-details]').textContent = item.description + ' • ' + date;
+  const series = cardInstallment(item);
+  const scopeField = dialog.querySelector('.transactions-delete-scope');
+  scopeField.hidden = !series;
+  scopeField.disabled = false;
+  scopeField.querySelector('[value="single"]').checked = true;
+  scopeField.querySelector('[data-delete-all-label]').textContent =
+    series ? 'Excluir todas as parcelas (' + series.count + ')' : 'Excluir todas as parcelas';
   dialog.querySelector('.transactions-delete-error').textContent = '';
   const confirmation = dialog.querySelector('[data-delete-confirm]');
   confirmation.disabled = false;
@@ -739,7 +799,10 @@ async function apiRequest(path, body, method){
     request.body=JSON.stringify(body);
   }
   const response = await fetch(path,request);
-  if(!response.ok) throw Object.assign(new Error('API request failed'),{status:response.status});
+  if(!response.ok){
+    const details = method === 'DELETE' && response.status === 409 ? await response.json().catch(()=>null) : null;
+    throw Object.assign(new Error('API request failed'),{status:response.status,code:details?.error});
+  }
   return response.status === 204 ? null : response.json();
 }
 
@@ -785,6 +848,7 @@ function requireTransaction(item){
 
 function forgetAccount(){
   accountEpoch++;
+  deletingTransactionIds.clear();
   avatarChange = null;
   preferenceState=null;
   accountUser=null;

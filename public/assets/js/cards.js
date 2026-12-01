@@ -144,7 +144,7 @@ function mountCards(focus){
             <button type="button" class="cards-primary" data-card-action="purchase" aria-controls="cards-purchase-form" aria-expanded="false">${cardIcon('add')} Lançar compra</button>
           </div>
         </section>
-        <form id="cards-purchase-form" class="cards-editor cards-purchase-form" aria-labelledby="cards-purchase-title" hidden>
+        <form id="cards-purchase-form" class="cards-editor cards-purchase-form" aria-labelledby="cards-purchase-title" novalidate hidden>
           <div class="cards-editor-heading cards-purchase-heading">
             ${cardIcon('receipt_long')}
             <div><h2 id="cards-purchase-title">Lançar no Cartão</h2><p>Registre compras à vista ou parceladas.</p></div>
@@ -163,7 +163,7 @@ function mountCards(focus){
               <p>As parcelas serão lançadas automaticamente nas próximas faturas.</p>
             </div>
             <div class="cards-form-pair">
-              <label>Parcelas<select name="installments">${Array.from({length:12},(_,i)=>`<option value="${i+1}">${i+1}x (${i ? 'Parcelado' : 'À vista'})</option>`).join('')}</select></label>
+              <label>Parcelas<input type="number" name="installments" min="1" max="120" step="1" value="1"></label>
               <label>Data da compra<input name="date" type="date" min="0001-01-01" max="9999-12-31" required></label>
             </div>
             <button type="submit" class="cards-primary" data-purchase-submit disabled>${cardIcon('check_circle')} Lançar na Fatura</button>
@@ -227,14 +227,15 @@ function mountCards(focus){
   const notice = find('.cards-notice');
   const retry = find('[data-card-action="retry"]');
   const error = editor.querySelector('.cards-error');
+  const installmentField = purchaseFields.installments;
+  function purchaseInstallments(){
+    return installmentField.validity.valid && installmentField.value ? installmentField.valueAsNumber : 1;
+  }
   function updateInstallments(){
     const cents = parseCents(purchaseFields.amount.value) ?? 0;
-    const count = Number(purchaseFields.installments.value);
-    const first = cardInstallmentAmount(cents,count,0);
-    const last = cardInstallmentAmount(cents,count,count-1);
-    purchase.querySelector('output').value = count === 1 ? '1x de '+format(first)+' à vista'
-      : first === last ? count+'x de '+format(first)+' sem juros'
-      : '1x de '+format(first)+' + '+(count-1)+'x de '+format(last)+' sem juros';
+    const count = purchaseInstallments();
+    const amount = 'R$ '+formatEntryAmount(Math.round(cents/count));
+    purchase.querySelector('output').value = count+'x de '+amount+(count === 1 ? ' à vista' : ' sem juros');
   }
   function resetPurchase(){
     purchase.reset();
@@ -403,7 +404,7 @@ function mountCards(focus){
     const values = new FormData(purchase);
     const cardId = Number(values.get('cardId'));
     const amount = parseCents(values.get('amount'));
-    const installments = Number(values.get('installments'));
+    const installments = purchaseInstallments();
     const date = values.get('date');
     const description = values.get('description').trim();
     const category = values.get('category');
@@ -415,9 +416,8 @@ function mountCards(focus){
     if(!card) return reject('Selecione um cartão ativo e desbloqueado.','cardId');
     if(!description) return reject('Informe a descrição da compra.','description');
     if(!categories.Despesa.includes(category)) return reject('Selecione uma categoria de despesa.','category');
-    if(!Number.isInteger(installments) || installments < 1 || installments > 12) return reject('Escolha entre 1 e 12 parcelas.','installments');
     if(amount === null || amount < installments) return reject('Informe pelo menos R$ 0,01 por parcela.','amount');
-    if(!date || cardInstallmentDate(date,installments-1,card.closingDay).startsWith('+')) return reject('Informe uma data válida para todas as parcelas.','date');
+    if(!purchaseFields.date.validity.valid || cardInstallmentDate(date,installments-1,card.closingDay).startsWith('+')) return reject('Informe uma data válida para todas as parcelas.','date');
     const record = {type:'Despesa',paymentMethod:'Cartão de crédito',status:'Pendente',
       cardId,amount,installments,date,description,category};
     busy = true;

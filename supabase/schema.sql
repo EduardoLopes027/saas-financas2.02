@@ -78,8 +78,9 @@ CREATE TABLE IF NOT EXISTS finflow_private.transactions (
   destination_payment_method text,
   notes text,
   recurrence text CHECK (recurrence IN ('Semanal','Mensal','Anual')),
-  installments integer CHECK (installments BETWEEN 2 AND 48),
+  installments integer CHECK (installments BETWEEN 2 AND 120),
   installment_number integer,
+  installment_group_id uuid,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (user_id, id),
@@ -228,6 +229,10 @@ CREATE TABLE IF NOT EXISTS finflow_private.cards (
 COMMENT ON COLUMN finflow_private.cards.credit_limit IS 'Integer BRL cents';
 
 ALTER TABLE finflow_private.transactions ADD COLUMN IF NOT EXISTS card_id integer;
+ALTER TABLE finflow_private.transactions ADD COLUMN IF NOT EXISTS installment_group_id uuid;
+CREATE INDEX IF NOT EXISTS transactions_user_installment_group
+  ON finflow_private.transactions(user_id, installment_group_id, installment_number)
+  WHERE installment_group_id IS NOT NULL;
 DO $$
 BEGIN
   IF NOT EXISTS (

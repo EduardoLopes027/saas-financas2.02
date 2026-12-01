@@ -1,5 +1,6 @@
 'use strict';
 
+const { randomUUID } = require('node:crypto');
 const { needsCardCheck, sqliteCards, CardUnavailableError } = require('./cards.cjs');
 
 const categories = new Map([
@@ -61,7 +62,7 @@ function transactionFields(body) {
         : destinationPaymentMethod != null)
       || (notes != null && (typeof notes !== 'string' || notes.length > 2000))
       || (recurrence != null && !recurrences.has(recurrence))
-      || !Number.isInteger(installments) || installments < 1 || installments > (cardId == null ? 48 : 12)
+      || !Number.isInteger(installments) || installments < 1 || installments > (cardId == null ? 48 : 120)
       || (cardId != null && (!Number.isInteger(cardId) || cardId < 1 || cardId > 2147483647
         || type !== 'Despesa' || paymentMethod !== 'Cartão de crédito' || recurrence != null))
       || amount < installments || (recurrence != null && installments > 1)
@@ -104,6 +105,15 @@ function localDate() {
     .map((part, index) => String(part).padStart(index === 0 ? 4 : 2, '0')).join('-');
 }
 
+function cardInstallmentDate(anchor, index, closingDay) {
+  const date = occurrenceDate(anchor, 'Mensal', index);
+  if (!date || Number(anchor.slice(-2)) <= closingDay || Number(date.slice(-2)) > closingDay) return date;
+  // A short month clamped the anchor to closing. Keep the installment in the following cycle.
+  const nextDay = new Date(date);
+  nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+  return nextDay.toISOString().slice(0, 10);
+}
+
 function* transactionRows(fields, closingDay) {
   if (!(fields.installments > 1)) {
     yield fields;
@@ -114,23 +124,75 @@ function* transactionRows(fields, closingDay) {
   const base = Number(total / count);
   const remainder = Number(total % count);
   const cardPurchase = fields.cardId != null;
-  const afterClosing = cardPurchase && Number(fields.date.slice(-2)) > closingDay;
+  const installmentGroupId = cardPurchase ? randomUUID() : null;
   for (let index = 0; index < fields.installments; index++) {
-    let date = occurrenceDate(fields.date, 'Mensal', index);
-    if (afterClosing && Number(date.slice(-2)) <= closingDay) {
-      // A short month clamped the anchor to its closing date. Keep the installment in the following cycle.
-      const nextDay = new Date(date);
-      nextDay.setUTCDate(nextDay.getUTCDate() + 1);
-      date = nextDay.toISOString().slice(0, 10);
-    }
     yield {
       ...fields,
       amount: base + (cardPurchase ? (index === 0 ? remainder : 0) : Number(index < remainder)),
-      date,
+      date: cardPurchase ? cardInstallmentDate(fields.date, index, closingDay) : occurrenceDate(fields.date, 'Mensal', index),
       description: cardPurchase ? fields.description + ` (${index + 1}/${fields.installments})` : fields.description,
       installmentNumber: index + 1,
+      ...(installmentGroupId && { installmentGroupId }),
     };
   }
+}
+
+class InstallmentGroupUnavailableError extends Error {}
+
+function legacyInstallmentBase(item) {
+  const suffix = /^(.*) \(([1-9]\d*)\/([1-9]\d*)\)$/s.exec(item.description);
+  if (suffix) {
+    const [, base, number, total] = suffix;
+    if (Number(total) < 2 || Number(total) > 120 || Number(number) > Number(total) || item.recurrence) return null;
+    return { base, labeled: true, total: Number(total), number: Number(number) };
+  }
+  if (!Number.isInteger(item.installments) || item.installments < 2 || item.installments > 120
+      || !Number.isInteger(item.installmentNumber) || item.installmentNumber < 1 || item.installmentNumber > item.installments) {
+    return null;
+  }
+  return item.cardId ? { base: item.description, labeled: false, total: item.installments, number: item.installmentNumber } : null;
+}
+
+function resolveLegacyInstallments(item, rows, { base, labeled, total, number }, closingDay) {
+  const matchingRows = [];
+  for (const row of rows) {
+    if (!labeled) {
+      if (row.description === base) matchingRows.push(row);
+      continue;
+    }
+    const label = legacyInstallmentBase(row);
+    if (label?.labeled && label.base === base && label.total === total) {
+      matchingRows.push({ ...row, installmentNumber: label.number });
+    }
+  }
+  if (!matchingRows.some(row => row.id === item.id)) return null;
+  if (labeled && new Set(matchingRows.map(row => row.installmentNumber)).size === matchingRows.length) {
+    return { id: randomUUID(), rows: matchingRows };
+  }
+  // When purchases reuse a label and ordinal, only group a unique, complete date sequence.
+  const slots = new Map();
+  for (const row of matchingRows) {
+    const key = row.installmentNumber + ':' + row.date;
+    if (!slots.has(key)) slots.set(key, []);
+    slots.get(key).push(row);
+  }
+  const matches = new Map();
+  for (const first of matchingRows.filter(row => row.installmentNumber === 1)) {
+    const schedules = [(date, index) => occurrenceDate(date, 'Mensal', index)];
+    if (labeled && closingDay) schedules.push((date, index) => cardInstallmentDate(date, index, closingDay));
+    for (const dateAt of schedules) {
+      if (dateAt(first.date, number - 1) !== item.date) continue;
+      const candidates = Array.from({ length: total }, (_, index) =>
+        slots.get((index + 1) + ':' + dateAt(first.date, index)) ?? []);
+      if (!candidates[number - 1].some(row => row.id === item.id) || candidates.some(slot => slot.length === 0)) continue;
+      if (candidates.some(slot => slot.length > 1)) return null;
+      const series = candidates.map(([row]) => row);
+      matches.set(series.map(row => row.id).join(','), series);
+      if (matches.size > 1) return null;
+    }
+  }
+  if (matches.size === 1) return { id: randomUUID(), rows: matches.values().next().value };
+  return null;
 }
 
 const editable = [
@@ -211,7 +273,10 @@ function transactionStore(db) {
       `);
     }
     if (!has('card_id')) db.exec('ALTER TABLE transactions ADD COLUMN card_id INTEGER REFERENCES cards(id) ON DELETE SET NULL');
+    if (!has('installment_group_id')) db.exec('ALTER TABLE transactions ADD COLUMN installment_group_id TEXT');
     db.exec(`
+      CREATE INDEX IF NOT EXISTS transactions_user_installment_group
+        ON transactions(user_id, installment_group_id, installment_number) WHERE installment_group_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS transactions_user_card_date
         ON transactions(user_id, card_id, date) WHERE card_id IS NOT NULL;
       CREATE TRIGGER IF NOT EXISTS transactions_card_owner_insert BEFORE INSERT ON transactions
@@ -241,6 +306,7 @@ function transactionStore(db) {
     SELECT t.id, type, category, amount, date, description, payment_method AS paymentMethod, status,
       destination_payment_method AS destinationPaymentMethod, notes, recurrence,
       installments, installment_number AS installmentNumber, t.card_id AS cardId,
+      installment_group_id AS installmentGroupId,
       r.name AS receiptName, r.mime_type AS receiptMimeType, length(r.bytes) AS receiptSize
     FROM transactions t LEFT JOIN transaction_receipts r ON r.transaction_id = t.id
     `;
@@ -253,10 +319,19 @@ function transactionStore(db) {
   const deleteReceipt = db.prepare('DELETE FROM transaction_receipts WHERE transaction_id = ?');
   const insert = db.prepare(`
     INSERT INTO transactions (user_id, type, category, amount, date, description, payment_method, status,
-      destination_payment_method, notes, recurrence, installments, installment_number, card_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      destination_payment_method, notes, recurrence, installments, installment_number, card_id, installment_group_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const remove = db.prepare('DELETE FROM transactions WHERE id = ? AND user_id = ?');
+  const removeGroup = db.prepare(`DELETE FROM transactions
+    WHERE user_id = ? AND installment_group_id = ? AND installment_number >= ?`);
+  const legacySeries = db.prepare(selectItems + ` WHERE t.user_id = ? AND installment_group_id IS NULL
+    AND recurrence IS NULL AND substr(description, 1, length(?)) = ?`);
+  const unlabeledSeries = db.prepare(selectItems + ` WHERE t.user_id = ? AND t.card_id = ?
+    AND installments = ? AND installment_group_id IS NULL AND description = ?`);
+  const groupLegacy = db.prepare(`UPDATE transactions SET installment_group_id = ?, installments = ?, installment_number = ?
+    WHERE user_id = ? AND id = ? AND installment_group_id IS NULL`);
+  const cardClosing = db.prepare('SELECT closing_day FROM cards WHERE user_id = ? AND id = ?');
   const saveReceipt = db.prepare('INSERT INTO transaction_receipts VALUES (?, ?, ?, ?)');
   const findReceipt = db.prepare(`
     SELECT r.name, r.mime_type AS mimeType, r.bytes
@@ -283,9 +358,9 @@ function transactionStore(db) {
   function insertItem(userId, fields) {
     const { type, category, amount, date, description, paymentMethod = null, status = null,
       destinationPaymentMethod = null, notes = null, recurrence = null, installments = null,
-      installmentNumber = null, cardId = null } = fields;
+      installmentNumber = null, cardId = null, installmentGroupId = null } = fields;
     const { lastInsertRowid: id } = insert.run(userId, type, category, amount, date, description,
-      paymentMethod, status, destinationPaymentMethod, notes, recurrence, installments, installmentNumber, cardId);
+      paymentMethod, status, destinationPaymentMethod, notes, recurrence, installments, installmentNumber, cardId, installmentGroupId);
     return { id, ...fields };
   }
 
@@ -316,8 +391,27 @@ function transactionStore(db) {
         return itemFromRow(find.get(userId, id));
       });
     },
-    remove(userId, id) {
-      return remove.run(id, userId).changes > 0;
+    remove(userId, id, scope = 'single') {
+      return atomic(() => {
+        const item = find.get(userId, id);
+        if (!item) return false;
+        let groupId = item.installmentGroupId;
+        const legacy = groupId ? null : legacyInstallmentBase(item);
+        if (legacy) {
+          const prefix = legacy.base + ' (';
+          const rows = legacy.labeled ? legacySeries.all(userId, prefix, prefix)
+            : unlabeledSeries.all(userId, item.cardId, legacy.total, legacy.base);
+          const group = resolveLegacyInstallments(item, rows, legacy, cardClosing.get(userId, item.cardId)?.closing_day);
+          if (group) {
+            groupId = group.id;
+            for (const row of group.rows) groupLegacy.run(groupId, legacy.total, row.installmentNumber, userId, row.id);
+          }
+        }
+        if (scope === 'single') return remove.run(id, userId).changes > 0;
+        if (!groupId) throw new InstallmentGroupUnavailableError();
+        const from = scope === 'upcoming' ? (legacy?.number ?? item.installmentNumber) : 1;
+        return removeGroup.run(userId, groupId, from).changes > 0;
+      });
     },
     receipt(userId, id) {
       return findReceipt.get(userId, id);
@@ -359,4 +453,5 @@ function transactionStore(db) {
   };
 }
 
-module.exports = { transactionFields, transactionStore, MAX_TRANSACTION_BODY, occurrenceDate, localDate, transactionRows, updateFields };
+module.exports = { transactionFields, transactionStore, MAX_TRANSACTION_BODY, occurrenceDate, localDate, transactionRows,
+  updateFields, legacyInstallmentBase, resolveLegacyInstallments, InstallmentGroupUnavailableError };

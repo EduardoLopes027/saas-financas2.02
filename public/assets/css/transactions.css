@@ -524,6 +524,33 @@
 .transactions-delete-dialog .transactions-delete-error { color: #be123c; }
 .transactions-delete-error:empty { display: none; }
 
+.transactions-delete-scope {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-inline-size: 0;
+  text-align: start;
+  font-size: .875rem;
+}
+.transactions-delete-scope legend { font-weight: 700; margin-bottom: 4px; }
+.transactions-delete-scope label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+}
+.transactions-delete-scope input[type="radio"] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--transaction-indigo, #4338ca);
+}
+.transactions-delete-scope input:focus-visible {
+  outline: 2px solid var(--transaction-indigo, #4338ca);
+  outline-offset: 3px;
+}
+
 .transactions-delete-dialog-actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

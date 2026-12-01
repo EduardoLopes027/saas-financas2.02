@@ -141,8 +141,8 @@ test('lançamentos persistem e ficam isolados entre duas contas', async t => {
   assert.equal(deleted.status, 204);
   assert.equal((await api(download, { cookie: a.cookie })).status, 404);
 
-  await require('./cards.test-helper.cjs').checkCardsApi((route, { method, cookie, body }) =>
-    fetch(app.url + '/api/' + route, {
+  await require('./cards.test-helper.cjs').checkCardsApi((route, { method, cookie, body, scope }) =>
+    fetch(app.url + '/api/' + route + (scope ? '?' + new URLSearchParams({ scope }) : ''), {
       method,
       headers: {
         ...(cookie && { Cookie: cookie }),
@@ -150,7 +150,14 @@ test('lançamentos persistem e ficam isolados entre duas contas', async t => {
         Origin: app.url,
       },
       body: body && JSON.stringify(body),
-    }), a.cookie, b.cookie);
+    }), a.cookie, b.cookie, undefined, groupId => {
+    const db = new DatabaseSync(databasePath);
+    try {
+      db.prepare('UPDATE transactions SET installment_group_id=NULL WHERE user_id=? AND installment_group_id=?').run(a.id, groupId);
+    } finally {
+      db.close();
+    }
+  });
 
   const sessionA = await (await api('/api/auth/session', { cookie: a.cookie })).json();
   const logout = await api('/api/auth/logout', { body: { expectedUserId: sessionA.user.id }, cookie: a.cookie });

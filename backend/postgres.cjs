@@ -1,7 +1,8 @@
 'use strict';
 
 const { X509Certificate } = require('node:crypto');
-const { occurrenceDate, localDate, transactionRows, updateFields } = require('./transactions.cjs');
+const { occurrenceDate, localDate, transactionRows, updateFields,
+  legacyInstallmentBase, resolveLegacyInstallments, InstallmentGroupUnavailableError } = require('./transactions.cjs');
 
 const { cardsStore, needsCardCheck, saoPauloDate, CardUnavailableError } = require('./cards.cjs');
 
@@ -23,7 +24,8 @@ async function checkCard(query, userId, previous, fields) {
 const columns = `t.id, t.type, t.category, (t.amount * 100)::bigint AS amount, t.date::text AS date,
   t.description, t.payment_method AS "paymentMethod", t.status,
   t.destination_payment_method AS "destinationPaymentMethod", t.notes, t.recurrence,
-  t.installments, t.installment_number AS "installmentNumber", t.card_id AS "cardId"`;
+  t.installments, t.installment_number AS "installmentNumber", t.card_id AS "cardId",
+  t.installment_group_id AS "installmentGroupId"`;
 const receiptColumns = `r.name AS "receiptName", r.mime_type AS "receiptMimeType",
   octet_length(r.bytes) AS "receiptSize"`;
 const joinReceipt = `LEFT JOIN ${schema}.transaction_receipts r
@@ -59,10 +61,10 @@ async function ensureReferences(query, userId, fields) {
 async function insertItem(query, userId, fields) {
   const [row] = await query.unsafe(`INSERT INTO ${schema}.transactions AS t
     (user_id, type, category, amount, date, description, payment_method, status,
-      destination_payment_method, notes, recurrence, installments, installment_number, card_id)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING ${columns}`,
+      destination_payment_method, notes, recurrence, installments, installment_number, card_id, installment_group_id)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING ${columns}`,
   [userId, ...mutableValues(fields), fields.recurrence ?? null, fields.installments ?? null,
-    fields.installmentNumber ?? null, fields.cardId ?? null]);
+    fields.installmentNumber ?? null, fields.cardId ?? null, fields.installmentGroupId ?? null]);
   return itemFromRow(row);
 }
 
@@ -412,9 +414,46 @@ function createStore(sql) {
           return item;
         });
       },
-      async remove(userId, id) {
-        const rows = await sql.unsafe(`DELETE FROM ${schema}.transactions WHERE user_id=$1 AND id=$2 RETURNING id`, [userId, id]);
-        return rows.length > 0;
+      async remove(userId, id, scope = 'single') {
+        return sql.begin(async query => {
+          await lockCards(query, userId);
+          const [item] = await query.unsafe(`SELECT ${columns} FROM ${schema}.transactions t
+            WHERE user_id=$1 AND id=$2 FOR UPDATE`, [userId, id]);
+          if (!item) return false;
+          let groupId = item.installmentGroupId;
+          const legacy = groupId ? null : legacyInstallmentBase(item);
+          if (legacy) {
+            const condition = legacy.labeled
+              ? 'recurrence IS NULL AND left(description, length($2::text))=$2'
+              : 'card_id=$2 AND installments=$3 AND description=$4';
+            const values = legacy.labeled ? [userId, legacy.base + ' (']
+              : [userId, item.cardId, legacy.total, legacy.base];
+            const rows = await query.unsafe(`SELECT ${columns} FROM ${schema}.transactions t
+              WHERE user_id=$1 AND installment_group_id IS NULL AND ${condition} ORDER BY id FOR UPDATE`, values);
+            const [card] = await query.unsafe(`SELECT closing_day FROM ${schema}.cards
+              WHERE user_id=$1 AND id=$2`, [userId, item.cardId]);
+            const group = resolveLegacyInstallments(item, rows, legacy, card?.closing_day);
+            if (group) {
+              groupId = group.id;
+              const ordinals = group.rows.map(row => ({ id: row.id, ordinal: row.installmentNumber }));
+              await query.unsafe(`UPDATE ${schema}.transactions t
+                SET installment_group_id=$1, installments=$3, installment_number=series.ordinal
+                FROM jsonb_to_recordset($4::text::jsonb) AS series(id integer, ordinal integer)
+                WHERE t.user_id=$2 AND t.installment_group_id IS NULL AND t.id=series.id`,
+              [groupId, userId, legacy.total, JSON.stringify(ordinals)]);
+            }
+          }
+          if (scope === 'single') {
+            const rows = await query.unsafe(`DELETE FROM ${schema}.transactions
+              WHERE user_id=$1 AND id=$2 RETURNING id`, [userId, id]);
+            return rows.length > 0;
+          }
+          if (!groupId) throw new InstallmentGroupUnavailableError();
+          const from = scope === 'upcoming' ? (legacy?.number ?? item.installmentNumber) : 1;
+          const deleted = await query.unsafe(`DELETE FROM ${schema}.transactions
+            WHERE user_id=$1 AND installment_group_id=$2 AND installment_number >= $3 RETURNING id`, [userId, groupId, from]);
+          return deleted.length > 0;
+        });
       },
       async receipt(userId, id) {
         const [receipt] = await sql.unsafe(`SELECT name, mime_type AS "mimeType", bytes FROM ${schema}.transaction_receipts

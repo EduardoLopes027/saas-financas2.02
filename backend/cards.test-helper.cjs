@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { saoPauloDate } = require('./cards.cjs');
 
-async function checkCardsApi(api, owner, other, checkUnscopedAccess) {
+async function checkCardsApi(api, owner, other, checkUnscopedAccess, clearGroupId) {
   const today = saoPauloDate();
   const closingDay = Number(today.slice(-2));
   const fields = {
@@ -96,7 +96,8 @@ async function checkCardsApi(api, owner, other, checkUnscopedAccess) {
     ...fields, closingDay: 30, dueDay: 8,
   }), 201);
   const purchase = { ...charge, cardId: cycleCard.id, date: '2028-01-31', amount: 1001 };
-  await checked(await call('transactions', 'POST', owner, { ...purchase, installments: 13 }), 400);
+  await checked(await call('transactions', 'POST', owner, { ...purchase, installments: 121 }), 400);
+  await checked(await call('transactions', 'POST', owner, { ...purchase, cardId: null, installments: 49 }), 400);
   const description = 'a'.repeat(80);
   const { item: anchored } = await checked(await call('transactions', 'POST', owner, { ...purchase, description }), 201);
   const { item: single } = await checked(await call('transactions', 'POST', owner, {
@@ -120,6 +121,110 @@ async function checkCardsApi(api, owner, other, checkUnscopedAccess) {
   const { items: onClosing } = await checked(await call('transactions', 'GET', owner), 200);
   assert.deepEqual(onClosing.filter(row => row.cardId === cycleCard.id && row.installments === 12)
     .reverse().slice(0, 3).map(row => row.date), ['2028-01-30', '2028-02-29', '2028-03-30']);
+
+  const { item: longPurchase } = await checked(await call('transactions', 'POST', owner, {
+    ...purchase, date: '2028-12-31', description: 'Compra longa', installments: 120, amount: 12059,
+  }), 201);
+  assert.equal(longPurchase.amount, 159);
+  const { items: allPurchases } = await checked(await call('transactions', 'GET', owner), 200);
+  const longSeries = allPurchases.filter(row => row.cardId === cycleCard.id && row.installments === 120).reverse();
+  assert.equal(longSeries.length, 120);
+  assert.deepEqual(longSeries.map(row => row.installmentNumber), Array.from({ length: 120 }, (_, index) => index + 1));
+  assert.equal(longSeries.reduce((sum, row) => sum + row.amount, 0), 12059);
+  assert.ok(longSeries.slice(1).every(row => row.amount === 100));
+  assert.deepEqual(longSeries.slice(0, 4).map(row => row.date),
+    ['2028-12-31', '2029-01-31', '2029-03-01', '2029-03-31']);
+  assert.equal(longSeries.at(-1).date, '2038-12-01');
+  assert.equal(longSeries.at(-1).description, 'Compra longa (120/120)');
+  await checked(await call('cards/' + cycleCard.id, 'DELETE', owner), 200);
+  const { items: afterDetach } = await checked(await call('transactions', 'GET', owner), 200);
+  assert.equal(afterDetach.filter(row => row.installments === 120 && row.cardId === undefined).length, 120);
+
+  const { item: groupCard } = await checked(await call('cards', 'POST', owner, fields), 201);
+  const groupCharge = { ...charge, cardId: groupCard.id, description: 'Mesmo nome', amount: 302 };
+  const addPurchase = async changes => (await checked(await call('transactions', 'POST', owner, {
+    ...groupCharge, ...changes,
+  }), 201)).item;
+  const readRows = async () => (await checked(await call('transactions', 'GET', owner), 200)).items;
+  const readCard = async () => (await checked(await call('cards', 'GET', owner), 200)).items.find(card => card.id === groupCard.id);
+  const remove = (row, scope, cookie = owner) => api('transactions/' + row.id, { method: 'DELETE', cookie, scope });
+  const firstGroup = await addPurchase();
+  const otherGroup = await addPurchase();
+  const standalone = await addPurchase({ installments: 1 });
+  assert.match(firstGroup.installmentGroupId, /^[a-f0-9-]{36}$/);
+  assert.notEqual(otherGroup.installmentGroupId, firstGroup.installmentGroupId);
+  assert.equal(standalone.installmentGroupId, undefined);
+  const firstRows = (await readRows()).filter(row => row.installmentGroupId === firstGroup.installmentGroupId);
+  assert.equal(firstRows.length, 3);
+  const second = firstRows.find(row => row.installmentNumber === 2);
+  assert.equal((await remove(second, 'upcoming', other)).status, 404);
+  assert.equal((await remove(second, 'bad_scope')).status, 400);
+  assert.equal((await remove(standalone, 'all')).status, 409);
+  assert.equal((await readCard()).currentInvoice, '5.06');
+  assert.equal((await remove(second, 'upcoming')).status, 204);
+  assert.equal((await readCard()).currentInvoice, '5.06');
+  assert.equal((await readCard()).availableLimit, '33.14');
+  assert.equal((await remove(firstGroup, 'all')).status, 204);
+  assert.equal((await readCard()).currentInvoice, '4.04');
+  assert.equal((await remove(otherGroup)).status, 204);
+  assert.equal((await readRows()).filter(row => row.installmentGroupId === otherGroup.installmentGroupId).length, 2);
+
+  const legacy = await addPurchase({ installments: 120, amount: 12059 });
+  const legacyRows = (await readRows()).filter(row => row.installmentGroupId === legacy.installmentGroupId);
+  assert.equal((await remove(legacy, 'single')).status, 204);
+  assert.equal((await remove(legacyRows.find(row => row.installmentNumber === 12), 'single')).status, 204);
+  await clearGroupId(legacy.installmentGroupId);
+  assert.equal((await remove(legacyRows.find(row => row.installmentNumber === 3), 'upcoming')).status, 204);
+  const secondLegacy = legacyRows.find(row => row.installmentNumber === 2);
+  assert.ok((await readRows()).some(row => row.id === secondLegacy.id));
+  assert.equal((await remove(secondLegacy, 'all')).status, 204);
+  const currentIds = new Set((await readRows()).map(row => row.id));
+  assert.ok(legacyRows.every(row => !currentIds.has(row.id)));
+  assert.ok(currentIds.has(standalone.id));
+  assert.equal((await readRows()).filter(row => row.installmentGroupId === otherGroup.installmentGroupId).length, 2);
+
+  for (const scope of [undefined, 'upcoming']) {
+    const firstLegacy = await addPurchase();
+    const originalRows = (await readRows()).filter(row => row.installmentGroupId === firstLegacy.installmentGroupId);
+    const selected = originalRows.find(row => row.installmentNumber === 2);
+    await clearGroupId(firstLegacy.installmentGroupId);
+    assert.equal((await remove(selected, scope)).status, 204);
+    const survivors = (await readRows()).filter(row => originalRows.some(original => original.id === row.id));
+    assert.deepEqual(survivors.map(row => row.installmentNumber).sort(), scope === 'upcoming' ? [1] : [1, 3]);
+    assert.match(survivors[0].installmentGroupId, /^[a-f0-9-]{36}$/);
+    assert.ok(survivors.every(row => row.installmentGroupId === survivors[0].installmentGroupId));
+    assert.equal((await remove(firstLegacy, 'all')).status, 204);
+    assert.ok((await readRows()).every(row => originalRows.every(original => original.id !== row.id)));
+  }
+
+  const january = await addPurchase({ date: '2028-01-15', description: 'Compra repetida', amount: 301 });
+  const february = await addPurchase({ date: '2028-02-15', description: 'Compra repetida', amount: 301 });
+  const purchasesByDate = await readRows();
+  const januaryRows = purchasesByDate.filter(row => row.installmentGroupId === january.installmentGroupId);
+  const februaryRows = purchasesByDate.filter(row => row.installmentGroupId === february.installmentGroupId);
+  await clearGroupId(january.installmentGroupId);
+  await clearGroupId(february.installmentGroupId);
+  assert.equal((await remove(januaryRows.find(row => row.installmentNumber === 2), 'all')).status, 204);
+  const remainingIds = new Set((await readRows()).map(row => row.id));
+  assert.ok(januaryRows.every(row => !remainingIds.has(row.id)));
+  assert.ok(februaryRows.every(row => remainingIds.has(row.id)));
+  assert.equal((await remove(februaryRows.find(row => row.installmentNumber === 2), 'upcoming')).status, 204);
+  assert.equal((await remove(february, 'all')).status, 204);
+
+  const detached = await addPurchase({ date: '2028-03-15', description: 'Compra sem cartão vinculado', amount: 301 });
+  const ambiguous = await addPurchase({ installments: 4 });
+  const duplicate = await addPurchase({ installments: 4 });
+  const ambiguousRows = (await readRows()).filter(row => row.installmentGroupId === ambiguous.installmentGroupId);
+  assert.equal((await remove(ambiguousRows.find(row => row.installmentNumber === 2), 'single')).status, 204);
+  await clearGroupId(ambiguous.installmentGroupId);
+  await clearGroupId(duplicate.installmentGroupId);
+  assert.equal((await remove(ambiguousRows.find(row => row.installmentNumber === 3), 'single')).status, 204);
+  assert.equal((await remove(ambiguous, 'all')).status, 409);
+  assert.ok((await readRows()).some(row => row.id === ambiguous.id && row.installmentGroupId === undefined));
+  await clearGroupId(detached.installmentGroupId);
+  await checked(await call('cards/' + groupCard.id, 'DELETE', owner), 200);
+  assert.equal((await remove(detached, 'all')).status, 204);
+  assert.ok((await readRows()).some(row => row.id === ambiguous.id));
 }
 
 module.exports = { checkCardsApi };

@@ -244,7 +244,10 @@ test('PostgreSQL descartável com papel restrito: autenticação, Google OAuth, 
   const migration = await readFile(join(__dirname, '../supabase/migrations/20261126000000_account_settings.sql'), 'utf8');
   const profileStart = schema.indexOf('ALTER TABLE finflow_private.users\n  ADD COLUMN IF NOT EXISTS phone');
   assert.ok(profileStart > 0);
-  await db.exec(schema.slice(0, profileStart) + 'COMMIT;');
+  const legacySchema = schema.slice(0, profileStart)
+    .replace('installments BETWEEN 2 AND 120', 'installments BETWEEN 2 AND 48')
+    .replace('  installment_group_id uuid,\n', '');
+  await db.exec(legacySchema + 'COMMIT;');
   await db.exec(migration);
   await db.exec(migration);
   await db.exec(avatarMigration);
@@ -260,6 +263,11 @@ test('PostgreSQL descartável com papel restrito: autenticação, Google OAuth, 
     DROP CONSTRAINT cards_card_theme_check,
     ADD CONSTRAINT cards_card_theme_check CHECK (card_theme IN ('purple','navy','green','red','rose'))`);
   await db.exec(bankThemeMigration);
+  const installmentMigration = await readFile(join(__dirname, '../supabase/migrations/20261201000000_card_installments_limit.sql'), 'utf8');
+  await db.exec(installmentMigration);
+  const groupMigration = await readFile(join(__dirname, '../supabase/migrations/20261201010000_card_installment_groups.sql'), 'utf8');
+  await db.exec(groupMigration);
+  await db.exec(groupMigration);
   await db.exec(schema);
   const [permissions] = (await db.query(`
     SELECT has_schema_privilege('anon','finflow_private','USAGE') AS anon,
@@ -324,8 +332,8 @@ test('PostgreSQL descartável com papel restrito: autenticação, Google OAuth, 
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const root = 'http://127.0.0.1:' + server.address().port;
-  const api = (path, { method = 'GET', cookie, body, browserOrigin = origin, parsed = false, code, state } = {}) =>
-    fetch(root + '/api/index?' + new URLSearchParams({ __route: path, ...(code && { code }), ...(state && { state }) }), {
+  const api = (path, { method = 'GET', cookie, body, browserOrigin = origin, parsed = false, code, state, scope } = {}) =>
+    fetch(root + '/api/index?' + new URLSearchParams({ __route: path, ...(code && { code }), ...(state && { state }), ...(scope && { scope }) }), {
       method,
       headers: {
         ...(browserOrigin && { Origin: browserOrigin }),
@@ -397,7 +405,8 @@ test('PostgreSQL descartável com papel restrito: autenticação, Google OAuth, 
   await require('./cards.test-helper.cjs').checkCardsApi(api, a, b, async () => {
     const [row] = await sql.unsafe('SELECT count(*)::integer AS count FROM finflow_private.cards');
     assert.equal(row.count, 0);
-  });
+  }, groupId => sql.unsafe(`UPDATE finflow_private.transactions SET installment_group_id=NULL
+    WHERE user_id=$1 AND installment_group_id=$2`, [user.id, groupId]));
   assert.equal((await api('auth/logout', { method: 'POST', cookie: a, body: { expectedUserId: user.id } })).status, 204);
   assert.equal((await api('auth/session', { cookie: a })).status, 401);
   assert.equal((await api('auth/session', { cookie: b })).status, 200);

@@ -182,6 +182,12 @@
           <span data-delete-details></span>
           <strong data-delete-amount></strong>
         </div>
+        <fieldset class="transactions-delete-scope" hidden>
+          <legend>Quais parcelas deseja excluir?</legend>
+          <label><input type="radio" name="deleteScope" value="single" checked> Excluir somente esta parcela</label>
+          <label><input type="radio" name="deleteScope" value="upcoming"> Excluir esta e as próximas parcelas</label>
+          <label><input type="radio" name="deleteScope" value="all"> <span data-delete-all-label>Excluir todas as parcelas</span></label>
+        </fieldset>
         <p class="transactions-delete-error" role="alert"></p>
         <div class="transactions-delete-dialog-actions">
           <button type="button" data-delete-cancel autofocus>Cancelar</button>

@@ -157,6 +157,15 @@
 .cards-installment-summary output { background: var(--cards-tint); border-radius: 999px; padding: 3px 9px; overflow-wrap: anywhere; }
 .cards-installment-summary p { color: var(--cards-muted); }
 .cards-purchase-form button:disabled { opacity: .55; cursor: default; }
+.cards-purchase-form input[type="number"][name="installments"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+.cards-purchase-form input[name="installments"]::-webkit-inner-spin-button,
+.cards-purchase-form input[name="installments"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
 .cards-editor-close {
   display: grid;
   place-items: center;

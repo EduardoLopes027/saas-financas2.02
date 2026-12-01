@@ -5,7 +5,7 @@ const { readFile, mkdir } = require('node:fs/promises');
 const { createServer } = require('node:http');
 const { dirname, join } = require('node:path');
 const { promisify } = require('node:util');
-const { transactionFields, transactionStore, MAX_TRANSACTION_BODY } = require('./transactions.cjs');
+const { transactionFields, transactionStore, MAX_TRANSACTION_BODY, InstallmentGroupUnavailableError } = require('./transactions.cjs');
 const { CardUnavailableError } = require('./cards.cjs');
 const { callbackPath, challenge, failure, flowCookie, newFlow, readFlow, redirect } = require('./google-oauth.cjs');
 
@@ -539,7 +539,9 @@ function createHandler(store, { secure = false, postgres = false, expectedOrigin
             'X-Content-Type-Options': 'nosniff',
           }).end(receipt.bytes);
         }
-        if (!await transactions.remove(user.id, id)) throw new HttpError(404, 'not_found');
+        const scope = params.get('scope') ?? 'single';
+        if (!['single', 'all', 'upcoming'].includes(scope)) throw new HttpError(400, 'invalid_scope');
+        if (!await transactions.remove(user.id, id, scope)) throw new HttpError(404, 'not_found');
         return response.writeHead(204, { 'Cache-Control': 'no-store' }).end();
       }
 
@@ -640,6 +642,9 @@ function createHandler(store, { secure = false, postgres = false, expectedOrigin
       }).end(content);
     } catch (error) {
       if (error instanceof CardUnavailableError) return json(response, 409, { error: 'card_unavailable' });
+      if (error instanceof InstallmentGroupUnavailableError) {
+        return json(response, 409, { error: 'installment_group_unavailable' });
+      }
       if (error instanceof AvatarBusyError) return json(response, 503, { error: 'avatar_processing_busy' });
       if (error instanceof HttpError) {
         if (!secure && error.status === 413) response.setHeader('Connection', 'close');
