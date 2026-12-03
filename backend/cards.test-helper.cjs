@@ -10,7 +10,9 @@ async function checkCardsApi(api, owner, other, checkUnscopedAccess, clearGroupI
     name: 'Cartão de teste', brand: 'Visa', last4Digits: '0042', creditLimit: '40.20',
     limitAlertPercent: 85, closingDay, dueDay: closingDay, cardTheme: 'navy', isLocked: false, active: true,
   };
-  const charge = { type: 'Despesa', category: 'Moradia', date: today, amount: 1021,
+  const dayBeforeClosing = new Date(today + 'T00:00:00Z');
+  dayBeforeClosing.setUTCDate(dayBeforeClosing.getUTCDate() - 1);
+  const charge = { type: 'Despesa', category: 'Moradia', date: dayBeforeClosing.toISOString().slice(0, 10), amount: 1021,
     paymentMethod: 'Cartão de crédito', status: 'Pendente', installments: 3 };
   const call = (path, method, cookie, body) => api(path, { method, cookie, body });
   async function checked(response, status) {
@@ -67,6 +69,7 @@ async function checkCardsApi(api, owner, other, checkUnscopedAccess, clearGroupI
   await checked(await call('transactions', 'POST', owner, { ...charge, cardId, paymentMethod: 'Pix' }), 400);
   const { item: first } = await checked(await call('transactions', 'POST', owner, { ...charge, cardId }), 201);
   assert.equal(first.cardId, cardId);
+  assert.equal(first.date, today);
   const listed = await checked(await call('transactions', 'GET', owner), 200);
   assert.deepEqual(listed.items.filter(row => row.cardId === cardId).map(row => row.amount), [340, 340, 341]);
   const accounts = await checked(await call('cards', 'GET', owner), 200);
@@ -104,13 +107,17 @@ async function checkCardsApi(api, owner, other, checkUnscopedAccess, clearGroupI
     ...purchase, date: '2028-01-30', description: 'À vista', installments: 1,
   }), 201);
   assert.equal(single.description, 'À vista');
-  assert.equal(single.date, '2028-01-30');
+  assert.equal(single.date, '2028-03-08');
+  const { item: beforeClosing } = await checked(await call('transactions', 'POST', owner, {
+    ...charge, card_id: cycleCard.id, date: '2028-01-29', installments: 1,
+  }), 201);
+  assert.equal(beforeClosing.date, '2028-02-08');
   const { items: purchases } = await checked(await call('transactions', 'GET', owner), 200);
   assert.deepEqual(purchases.filter(row => row.cardId === cycleCard.id && row.installments === 3)
     .reverse().map(({ date, amount, description }) => [date, amount, description]), [
-    ['2028-01-31', 335, description + ' (1/3)'],
-    ['2028-03-01', 333, description + ' (2/3)'],
-    ['2028-03-31', 333, description + ' (3/3)'],
+    ['2028-03-08', 335, description + ' (1/3)'],
+    ['2028-04-08', 333, description + ' (2/3)'],
+    ['2028-05-08', 333, description + ' (3/3)'],
   ]);
   const { item: editedPurchase } = await checked(await call('transactions/' + anchored.id, 'PATCH', owner, { notes: 'Teste' }), 200);
   assert.equal(editedPurchase.description, description + ' (1/3)');
@@ -120,7 +127,7 @@ async function checkCardsApi(api, owner, other, checkUnscopedAccess, clearGroupI
   assert.equal(twelve.description, 'Compra no fechamento (1/12)');
   const { items: onClosing } = await checked(await call('transactions', 'GET', owner), 200);
   assert.deepEqual(onClosing.filter(row => row.cardId === cycleCard.id && row.installments === 12)
-    .reverse().slice(0, 3).map(row => row.date), ['2028-01-30', '2028-02-29', '2028-03-30']);
+    .reverse().slice(0, 3).map(row => row.date), ['2028-03-08', '2028-04-08', '2028-05-08']);
 
   const { item: longPurchase } = await checked(await call('transactions', 'POST', owner, {
     ...purchase, date: '2028-12-31', description: 'Compra longa', installments: 120, amount: 12059,
@@ -133,8 +140,8 @@ async function checkCardsApi(api, owner, other, checkUnscopedAccess, clearGroupI
   assert.equal(longSeries.reduce((sum, row) => sum + row.amount, 0), 12059);
   assert.ok(longSeries.slice(1).every(row => row.amount === 100));
   assert.deepEqual(longSeries.slice(0, 4).map(row => row.date),
-    ['2028-12-31', '2029-01-31', '2029-03-01', '2029-03-31']);
-  assert.equal(longSeries.at(-1).date, '2038-12-01');
+    ['2029-02-08', '2029-03-08', '2029-04-08', '2029-05-08']);
+  assert.equal(longSeries.at(-1).date, '2039-01-08');
   assert.equal(longSeries.at(-1).description, 'Compra longa (120/120)');
   await checked(await call('cards/' + cycleCard.id, 'DELETE', owner), 200);
   const { items: afterDetach } = await checked(await call('transactions', 'GET', owner), 200);
@@ -226,7 +233,7 @@ async function checkCardsApi(api, owner, other, checkUnscopedAccess, clearGroupI
   assert.equal((await remove(detached, 'all')).status, 204);
   assert.ok((await readRows()).some(row => row.id === ambiguous.id));
 
-  const { item: subscriptionCard } = await checked(await call('cards', 'POST', owner, { ...fields, closingDay: 30 }), 201);
+  const { item: subscriptionCard } = await checked(await call('cards', 'POST', owner, { ...fields, closingDay: 30, dueDay: 31 }), 201);
   const subscription = {
     ...charge, cardId: subscriptionCard.id, date: '2028-01-31', description: '  Streaming (mensal)  ',
     amount: 1599, is_recurring: true,
@@ -247,8 +254,8 @@ async function checkCardsApi(api, owner, other, checkUnscopedAccess, clearGroupI
   assert.equal(subscriptionRows.length, 24);
   assert.ok(subscriptionRows.every((row, index) => row.isRecurring === true && row.amount === 1599
     && row.description === subscription.description && row.installmentNumber === index + 1));
-  assert.deepEqual(subscriptionRows.slice(0, 3).map(row => row.date), ['2028-01-31', '2028-03-01', '2028-03-31']);
-  assert.equal(subscriptionRows.at(-1).date, '2029-12-31');
+  assert.deepEqual(subscriptionRows.slice(0, 3).map(row => row.date), ['2028-02-29', '2028-03-31', '2028-04-30']);
+  assert.equal(subscriptionRows.at(-1).date, '2030-01-31');
   assert.equal((await remove(subscriptionRows[1], 'upcoming', other)).status, 404);
   assert.equal((await remove(subscriptionRows[0])).status, 204);
   assert.equal((await readRows()).filter(row => row.installmentGroupId === firstSubscription.installmentGroupId).length, 23);
@@ -269,14 +276,14 @@ async function checkCardsApi(api, owner, other, checkUnscopedAccess, clearGroupI
   assert.equal((await remove(cutoff, 'upcoming')).status, 204);
   for (const row of await inGroup(continuing)) assert.equal((await remove(row, 'single')).status, 204);
   assert.equal((await inGroup(continuing)).length, 0);
-  await materializeAt('2030-03-01');
-  await materializeAt('2030-03-01');
+  await materializeAt('2030-03-31');
+  await materializeAt('2030-03-31');
   const renewed = await inGroup(continuing);
   assert.deepEqual(renewed.map(row => [row.installmentNumber, row.date, row.amount, row.isRecurring]), [
-    [26, '2030-03-01', 1599, true], [25, '2030-01-31', 1599, true],
+    [26, '2030-03-31', 1599, true], [25, '2030-02-28', 1599, true],
   ]);
   assert.equal((await remove(renewed[0], 'single')).status, 204);
-  await materializeAt('2030-03-31');
+  await materializeAt('2030-04-30');
   assert.deepEqual((await inGroup(continuing)).map(row => row.installmentNumber), [27, 25]);
   assert.equal((await inGroup(firstSubscription)).length, 0);
   assert.equal((await inGroup(cancelled)).length, 0);
@@ -284,7 +291,8 @@ async function checkCardsApi(api, owner, other, checkUnscopedAccess, clearGroupI
   assert.equal((await inGroup(separateSubscription)).length, 27);
 
   // Reading the Cards invoice must materialize the due charge without first reading transactions.
-  const invoiceStart = (Number(today.slice(0, 4)) - 2) + today.slice(4, 8) + '01';
+  const invoiceStart = (dayBeforeClosing.getUTCFullYear() - 2)
+    + dayBeforeClosing.toISOString().slice(4, 8) + '01';
   const { item: invoiceCard } = await checked(await call('cards', 'POST', owner, { ...fields, dueDay: closingDay }), 201);
   const invoiceSubscription = { ...subscription, cardId: invoiceCard.id, date: invoiceStart };
   await checked(await call('transactions', 'POST', owner, invoiceSubscription), 201);

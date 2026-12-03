@@ -42,29 +42,35 @@ let demoCards = [
 let nextDemoCardId = Math.max(...demoCards.map(card=>card.id)) + 1;
 const canChargeCard = card => card.active && !card.isLocked;
 
+function cardMonthDay(date, offset, day){
+  const target = new Date(date.slice(0,7)+'-01T00:00:00Z');
+  target.setUTCMonth(target.getUTCMonth()+offset+1,0);
+  target.setUTCDate(Math.min(day,target.getUTCDate()));
+  return target.toISOString().split('T')[0];
+}
+
 function demoCardCycle(today, card){
-  const [year, month] = today.split('-').map(Number);
-  const day = (offset, value) => {
-    const end = new Date(Date.UTC(year,month + offset,0)).getUTCDate();
-    return new Date(Date.UTC(year,month - 1 + offset,Math.min(value,end))).toISOString().slice(0,10);
-  };
-  const lastClosed = today >= day(0,card.closingDay) ? 0 : -1;
-  const dueMonth = lastClosed + Number(card.dueDay <= card.closingDay);
+  const day = (offset, value) => cardMonthDay(today,offset,value);
+  const lastClosed = Number(today.slice(-2)) >= card.closingDay ? 0 : -1;
+  const dueOffset = Number(card.dueDay < card.closingDay);
+  const dueMonth = lastClosed + dueOffset;
   const closed = today <= day(dueMonth,card.dueDay);
   const endMonth = lastClosed + Number(!closed);
-  return {start:day(endMonth - 1,card.closingDay),end:day(endMonth,card.closingDay),closed};
+  return {start:day(endMonth - 1,card.closingDay),end:day(endMonth,card.closingDay),
+    invoiceMonth:day(endMonth+dueOffset,card.dueDay).slice(0,7),closed};
 }
 
 const demoCardCents = amount => BigInt(String(amount).replace('.',''));
 const demoSubscriptionMonths = 24;
 const cardInstallmentAmount = (total,count,index) => Math.floor(total/count) + (index === 0 ? total%count : 0);
 
-function cardInstallmentDate(date,index,closingDay){
-  const installment = entryDateOffset(date,index);
-  const afterClosing = Number(date.slice(-2)) > closingDay;
-  return afterClosing && Number(installment.slice(-2)) <= closingDay
-    ? entryDateOffset(date,index,1) : installment;
+function cardChargeDueDate(date,card,index = 0){
+  const offset = Number(Number(date.slice(-2)) >= card.closingDay)
+    + Number(card.dueDay < card.closingDay);
+  return cardMonthDay(date,offset+index,card.dueDay);
 }
+
+const cardInvoiceMonth = new Intl.DateTimeFormat('pt-BR',{month:'short',timeZone:'UTC'});
 
 async function loadCards(){
   if(appMode !== 'demo') return apiRequest('/api/cards');
@@ -75,7 +81,9 @@ async function loadCards(){
     for(const entry of entries){
       if(entry.cardId !== card.id || entry.status === 'Pago') continue;
       used += BigInt(entry.amount);
-      if(entry.date > cycle.start && entry.date <= cycle.end) invoice += BigInt(entry.amount);
+      const inCurrentInvoice = entry.cardPurchaseDate ? entry.date.slice(0,7) === cycle.invoiceMonth
+        : entry.date > cycle.start && entry.date <= cycle.end;
+      if(inCurrentInvoice) invoice += BigInt(entry.amount);
     }
     const limit = demoCardCents(card.creditLimit), available = limit - used;
     if(card.active){
@@ -169,6 +177,7 @@ function mountCards(focus){
             <div class="cards-alert cards-installment-summary">
               <div><strong data-purchase-summary-title>Parcelamento</strong><output></output></div>
               <p>As parcelas serão lançadas automaticamente nas próximas faturas.</p>
+              <p data-purchase-due role="status"></p>
             </div>
             <div class="cards-form-pair">
               <label data-purchase-installments>Parcelas<input type="number" name="installments" min="1" max="120" step="1" value="1"></label>
@@ -238,6 +247,21 @@ function mountCards(focus){
   const installmentField = purchaseFields.installments;
   const recurringPurchase = () => purchaseFields.purchaseKind.value === 'recurring';
   const purchaseSummary = purchase.querySelector('.cards-installment-summary');
+  const purchaseDue = purchaseSummary.querySelector('[data-purchase-due]');
+  function updatePurchaseDue(){
+    const date = purchaseFields.date;
+    const card = items.find(item=>String(item.id) === purchaseFields.cardId.value && canChargeCard(item));
+    let message = '';
+    if(card && date.value && date.validity.valid){
+      const due = cardChargeDueDate(date.value,card);
+      if(!due.startsWith('+')){
+        const [year,month,day] = due.split('-');
+        const label = cardInvoiceMonth.format(new Date(due+'T00:00:00Z')).replace(/\.$/,'');
+        message = '1ª cobrança na fatura de '+label[0].toUpperCase()+label.slice(1)+'/'+year+' (venc. '+day+'/'+month+')';
+      }
+    }
+    if(purchaseDue.textContent !== message) purchaseDue.textContent = message;
+  }
   function purchaseInstallments(){
     return installmentField.validity.valid && installmentField.value ? installmentField.valueAsNumber : 1;
   }
@@ -264,6 +288,7 @@ function mountCards(focus){
     purchaseFields.date.value = localCalendarDate();
     purchaseError.textContent = '';
     updateInstallments();
+    updatePurchaseDue();
   }
   function showPanel(panel, field){
     panel.hidden = false;
@@ -299,6 +324,7 @@ function mountCards(focus){
     purchaseSubmit.disabled = !available;
     purchaseHint.textContent = available ? '' : items.length
       ? 'Ative ou desbloqueie um cartão para lançar uma compra.' : 'Cadastre um cartão para lançar uma compra.';
+    updatePurchaseDue();
   }
   const limitCents = () => Number(fields.creditLimit.value.replace(/\D/g,''));
   const updateAlert = () => {
@@ -419,6 +445,10 @@ function mountCards(focus){
       if(cents !== null) event.target.value = 'R$ '+formatEntryAmount(cents);
     }
     updateInstallments();
+    if(event.target === purchaseFields.cardId || event.target === purchaseFields.date) updatePurchaseDue();
+  });
+  purchase.addEventListener('change',event=>{
+    if(event.target === purchaseFields.cardId || event.target === purchaseFields.date) updatePurchaseDue();
   });
   purchase.addEventListener('submit',async event=>{
     event.preventDefault();
@@ -441,7 +471,8 @@ function mountCards(focus){
     if(!categories.Despesa.includes(category)) return reject('Selecione uma categoria de despesa.','category');
     if(amount === null || amount < installments) return reject(recurring
       ? 'Informe um valor mensal de pelo menos R$ 0,01.' : 'Informe pelo menos R$ 0,01 por parcela.','amount');
-    if(!purchaseFields.date.validity.valid || cardInstallmentDate(date,installments-1,card.closingDay).startsWith('+')) return reject('Informe uma data válida para todas as parcelas.','date');
+    const chargeCount = recurring && appMode === 'demo' ? demoSubscriptionMonths : installments;
+    if(!date || !purchaseFields.date.validity.valid || cardChargeDueDate(date,card,chargeCount-1).startsWith('+')) return reject('Informe uma data válida para todas as cobranças.','date');
     const record = {type:'Despesa',paymentMethod:'Cartão de crédito',status:'Pendente',
       cardId,amount,date,description,category,...(recurring ? {is_recurring:true} : {installments})};
     busy = true;
@@ -455,16 +486,13 @@ function mountCards(focus){
       if(appMode === 'demo'){
         if(scenario.value === 'empty'){entries = [];scenario.value = 'normal';}
         const {is_recurring, ...demoRecord} = record;
-        const batch = demoBatch(recurring ? {...demoRecord,installments:demoSubscriptionMonths} : demoRecord);
-        if(recurring) batch.forEach((entry,index)=>{
-          entry.amount = amount;
-          entry.date = cardInstallmentDate(date,index,card.closingDay);
-          entry.isRecurring = true;
-        });
-        if(installments > 1) batch.forEach((entry,index)=>{
-          entry.amount = cardInstallmentAmount(amount,installments,index);
-          entry.date = cardInstallmentDate(date,index,card.closingDay);
-          entry.description = description+' ('+(index+1)+'/'+installments+')';
+        const batch = demoBatch({...demoRecord,installments:chargeCount});
+        batch.forEach((entry,index)=>{
+          entry.cardPurchaseDate = date;
+          entry.date = cardChargeDueDate(date,card,index);
+          entry.amount = recurring ? amount : cardInstallmentAmount(amount,installments,index);
+          if(recurring) entry.isRecurring = true;
+          if(installments > 1) entry.description = description+' ('+(index+1)+'/'+installments+')';
         });
         entries.push(...batch);
       }else{

@@ -247,7 +247,8 @@ test('PostgreSQL descartável com papel restrito: autenticação, Google OAuth, 
   const legacySchema = schema.slice(0, profileStart)
     .replace('installments BETWEEN 2 AND 120', 'installments BETWEEN 2 AND 48')
     .replace('  installment_group_id uuid,\n', '')
-    .replace('  is_recurring boolean NOT NULL DEFAULT false,\n', '');
+    .replace('  is_recurring boolean NOT NULL DEFAULT false,\n', '')
+    .replace('  date_is_card_due boolean NOT NULL DEFAULT false,\n', '');
   await db.exec(legacySchema + 'COMMIT;');
   await db.exec(migration);
   await db.exec(migration);
@@ -272,6 +273,9 @@ test('PostgreSQL descartável com papel restrito: autenticação, Google OAuth, 
   const subscriptionMigration = await readFile(join(__dirname, '../supabase/migrations/20261201020000_card_subscriptions.sql'), 'utf8');
   await db.exec(subscriptionMigration);
   await db.exec(subscriptionMigration);
+  const dueDatesMigration = await readFile(join(__dirname, '../supabase/migrations/20261201030000_card_due_dates.sql'), 'utf8');
+  await db.exec(dueDatesMigration);
+  await db.exec(dueDatesMigration);
   await db.exec(schema);
   const [permissions] = (await db.query(`
     SELECT has_schema_privilege('anon','finflow_private','USAGE') AS anon,

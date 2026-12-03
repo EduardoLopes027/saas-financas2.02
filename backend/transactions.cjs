@@ -50,7 +50,7 @@ function transactionFields(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
   const {
     type, category, amount, date, description = '', paymentMethod, status,
-    destinationPaymentMethod, notes, recurrence, installments = 1, receipt, cardId, is_recurring = false,
+    destinationPaymentMethod, notes, recurrence, installments = 1, receipt, cardId = body.card_id, is_recurring = false,
   } = body;
   if (!categories.get(type)?.includes(category) || !isCalendarDate(date)
       || !Number.isSafeInteger(amount) || amount <= 0
@@ -119,22 +119,38 @@ function cardInstallmentDate(anchor, index, closingDay) {
   return nextDay.toISOString().slice(0, 10);
 }
 
+function cardDueDate(anchor, index, closingDay, dueDay) {
+  const offset = Number(Number(anchor.slice(-2)) >= closingDay) + Number(dueDay < closingDay);
+  const nominalDate = new Date(anchor.slice(0, 8) + '01');
+  nominalDate.setUTCMonth(nominalDate.getUTCMonth() + offset + index);
+  const lastDay = new Date(nominalDate);
+  lastDay.setUTCMonth(lastDay.getUTCMonth() + 1, 0);
+  nominalDate.setUTCDate(Math.min(dueDay, lastDay.getUTCDate()));
+  return nominalDate.getUTCFullYear() <= 9999 ? nominalDate.toISOString().slice(0, 10) : null;
+}
+
+class CardDueDateUnavailableError extends Error {}
+
 function subscriptionRow(fields, groupId, index, date) {
   return { ...fields, date, installments: CARD_SUBSCRIPTION_MONTHS, installmentNumber: index + 1, installmentGroupId: groupId };
 }
 
-function nextTransactionRule(fields, first, closingDay) {
+function nextTransactionRule(fields, first, card) {
   if (fields.isRecurring) {
     const nextIndex = CARD_SUBSCRIPTION_MONTHS;
-    const ruleFields = { ...fields, installmentGroupId: first.installmentGroupId, subscriptionClosingDay: closingDay };
+    const ruleFields = { ...fields, installmentGroupId: first.installmentGroupId, subscriptionClosingDay: card.closing_day,
+      subscriptionDueDay: card.due_day, dateIsCardDue: true };
     return { fields: ruleFields, index: nextIndex, date: ruleDate(ruleFields, nextIndex) };
   }
   if (fields.recurrence) return { fields, index: 1, date: ruleDate(fields, 1) };
 }
 
 function ruleDate(fields, index) {
-  return fields.isRecurring ? cardInstallmentDate(fields.date, index, fields.subscriptionClosingDay)
-    : occurrenceDate(fields.date, fields.recurrence, index);
+  if (!fields.isRecurring) return occurrenceDate(fields.date, fields.recurrence, index);
+  if (fields.dateIsCardDue) {
+    return cardDueDate(fields.date, index, fields.subscriptionClosingDay, fields.subscriptionDueDay);
+  }
+  return cardInstallmentDate(fields.date, index, fields.subscriptionClosingDay);
 }
 
 function ruleRow(fields, index, date) {
@@ -142,16 +158,21 @@ function ruleRow(fields, index, date) {
     : { ...fields, date };
 }
 
-function* transactionRows(fields, closingDay) {
+function* transactionRows(fields, card) {
+  const dueDate = index => cardDueDate(fields.date, index, card.closing_day, card.due_day);
+  const dateFields = index => ({ date: dueDate(index), dateIsCardDue: true });
+  if (card && !dueDate((fields.isRecurring ? CARD_SUBSCRIPTION_MONTHS : fields.installments ?? 1) - 1)) {
+    throw new CardDueDateUnavailableError();
+  }
   if (fields.isRecurring) {
     const installmentGroupId = randomUUID();
     for (let index = 0; index < CARD_SUBSCRIPTION_MONTHS; index++) {
-      yield subscriptionRow(fields, installmentGroupId, index, cardInstallmentDate(fields.date, index, closingDay));
+      yield subscriptionRow({ ...fields, dateIsCardDue: true }, installmentGroupId, index, dueDate(index));
     }
     return;
   }
   if (!(fields.installments > 1)) {
-    yield fields;
+    yield card ? { ...fields, ...dateFields(0) } : fields;
     return;
   }
   const total = BigInt(fields.amount);
@@ -164,7 +185,7 @@ function* transactionRows(fields, closingDay) {
     yield {
       ...fields,
       amount: base + (cardPurchase ? (index === 0 ? remainder : 0) : Number(index < remainder)),
-      date: cardPurchase ? cardInstallmentDate(fields.date, index, closingDay) : occurrenceDate(fields.date, 'Mensal', index),
+      ...(cardPurchase ? dateFields(index) : { date: occurrenceDate(fields.date, 'Mensal', index) }),
       description: cardPurchase ? fields.description + ` (${index + 1}/${fields.installments})` : fields.description,
       installmentNumber: index + 1,
       ...(installmentGroupId && { installmentGroupId }),
@@ -312,6 +333,7 @@ function transactionStore(db) {
     if (!has('card_id')) db.exec('ALTER TABLE transactions ADD COLUMN card_id INTEGER REFERENCES cards(id) ON DELETE SET NULL');
     if (!has('installment_group_id')) db.exec('ALTER TABLE transactions ADD COLUMN installment_group_id TEXT');
     if (!has('is_recurring')) db.exec('ALTER TABLE transactions ADD COLUMN is_recurring INTEGER NOT NULL DEFAULT 0 CHECK (is_recurring IN (0, 1))');
+    if (!has('date_is_card_due')) db.exec('ALTER TABLE transactions ADD COLUMN date_is_card_due INTEGER NOT NULL DEFAULT 0');
     db.exec(`
       CREATE INDEX IF NOT EXISTS transactions_user_installment_group
         ON transactions(user_id, installment_group_id, installment_number) WHERE installment_group_id IS NOT NULL;
@@ -357,8 +379,8 @@ function transactionStore(db) {
   const deleteReceipt = db.prepare('DELETE FROM transaction_receipts WHERE transaction_id = ?');
   const insert = db.prepare(`
     INSERT INTO transactions (user_id, type, category, amount, date, description, payment_method, status,
-      destination_payment_method, notes, recurrence, installments, installment_number, card_id, installment_group_id, is_recurring)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      destination_payment_method, notes, recurrence, installments, installment_number, card_id, installment_group_id, is_recurring, date_is_card_due)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const remove = db.prepare('DELETE FROM transactions WHERE id = ? AND user_id = ?');
   const removeGroup = db.prepare(`DELETE FROM transactions
@@ -387,7 +409,7 @@ function transactionStore(db) {
   const stopSubscription = db.prepare(`UPDATE transaction_recurrences SET next_date = NULL
     WHERE user_id = ? AND json_extract(fields, '$.installmentGroupId') = ?`);
 
-  const usableCard = db.prepare('SELECT closing_day FROM cards WHERE user_id = ? AND id = ? AND is_locked = 0 AND active = 1');
+  const usableCard = db.prepare('SELECT closing_day, due_day FROM cards WHERE user_id = ? AND id = ? AND is_locked = 0 AND active = 1');
   function checkCard(userId, previous, fields) {
     if (!needsCardCheck(previous, fields)) return;
     const card = usableCard.get(userId, fields.cardId);
@@ -398,11 +420,12 @@ function transactionStore(db) {
   function insertItem(userId, fields) {
     const { type, category, amount, date, description, paymentMethod = null, status = null,
       destinationPaymentMethod = null, notes = null, recurrence = null, installments = null,
-      installmentNumber = null, cardId = null, installmentGroupId = null, isRecurring = false } = fields;
+      installmentNumber = null, cardId = null, installmentGroupId = null, isRecurring = false, dateIsCardDue = false } = fields;
     const { lastInsertRowid: id } = insert.run(userId, type, category, amount, date, description,
       paymentMethod, status, destinationPaymentMethod, notes, recurrence, installments, installmentNumber, cardId, installmentGroupId,
-      Number(isRecurring));
-    return { id, ...fields };
+      Number(isRecurring), Number(dateIsCardDue));
+    const { dateIsCardDue: storedDateKind, ...item } = fields;
+    return { id, ...item };
   }
 
   function itemFromRow({ receiptName, receiptMimeType, receiptSize, ...row }) {
@@ -484,11 +507,11 @@ function transactionStore(db) {
       return atomic(() => {
         const card = checkCard(userId, null, fields);
         let item;
-        for (const row of transactionRows(fields, card?.closing_day)) {
+        for (const row of transactionRows(fields, card)) {
           const inserted = insertItem(userId, row);
           item ??= inserted;
         }
-        const rule = nextTransactionRule(fields, item, card?.closing_day);
+        const rule = nextTransactionRule(fields, item, card);
         if (rule) saveRule.run(userId, JSON.stringify(rule.fields), rule.index, rule.date);
         if (receipt) {
           const { name, mimeType, bytes } = receipt;
@@ -501,6 +524,6 @@ function transactionStore(db) {
   };
 }
 
-module.exports = { transactionFields, transactionStore, MAX_TRANSACTION_BODY, occurrenceDate, localDate, transactionRows,
+module.exports = { CardDueDateUnavailableError, transactionFields, transactionStore, MAX_TRANSACTION_BODY, occurrenceDate, localDate, transactionRows,
   updateFields, legacyInstallmentBase, resolveLegacyInstallments, InstallmentGroupUnavailableError,
   nextTransactionRule, ruleDate, ruleRow };

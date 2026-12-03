@@ -16,7 +16,7 @@ async function lockCards(query, userId) {
 
 async function checkCard(query, userId, previous, fields) {
   if (!needsCardCheck(previous, fields)) return;
-  const [card] = await query.unsafe(`SELECT closing_day FROM ${schema}.cards
+  const [card] = await query.unsafe(`SELECT closing_day, due_day FROM ${schema}.cards
     WHERE user_id = $1 AND id = $2 AND active AND NOT is_locked`, [userId, fields.cardId]);
   if (!card) throw new CardUnavailableError();
   return card;
@@ -61,10 +61,10 @@ async function ensureReferences(query, userId, fields) {
 async function insertItem(query, userId, fields) {
   const [row] = await query.unsafe(`INSERT INTO ${schema}.transactions AS t
     (user_id, type, category, amount, date, description, payment_method, status,
-      destination_payment_method, notes, recurrence, installments, installment_number, card_id, installment_group_id, is_recurring)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING ${columns}`,
+      destination_payment_method, notes, recurrence, installments, installment_number, card_id, installment_group_id, is_recurring, date_is_card_due)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING ${columns}`,
   [userId, ...mutableValues(fields), fields.recurrence ?? null, fields.installments ?? null,
-    fields.installmentNumber ?? null, fields.cardId ?? null, fields.installmentGroupId ?? null, fields.isRecurring ?? false]);
+    fields.installmentNumber ?? null, fields.cardId ?? null, fields.installmentGroupId ?? null, fields.isRecurring ?? false, fields.dateIsCardDue ?? false]);
   return itemFromRow(row);
 }
 
@@ -388,11 +388,11 @@ function createStore(sql) {
           }
           await ensureReferences(query, userId, fields);
           let item;
-          for (const row of transactionRows(fields, card?.closing_day)) {
+          for (const row of transactionRows(fields, card)) {
             const inserted = await insertItem(query, userId, row);
             item ??= inserted;
           }
-          const rule = nextTransactionRule(fields, item, card?.closing_day);
+          const rule = nextTransactionRule(fields, item, card);
           if (rule) {
             await query.unsafe(`INSERT INTO ${schema}.recurring_rules (user_id, fields, next_index, next_date)
               VALUES ($1,$2::text::jsonb,$3,$4)`, [userId, JSON.stringify(rule.fields), rule.index, rule.date]);

@@ -56,11 +56,15 @@ function cycle(today, closingDay, dueDay) {
     return new Date(Date.UTC(year, month - 1 + offset, Math.min(dayOfMonth, end)))
       .toISOString().slice(0, 10);
   }
-  const lastClosed = today >= day(0, closingDay) ? 0 : -1;
-  const dueMonth = lastClosed + Number(dueDay <= closingDay);
+  const lastClosed = Number(today.slice(-2)) >= closingDay ? 0 : -1;
+  const dueOffset = Number(dueDay < closingDay);
+  const dueMonth = lastClosed + dueOffset;
   const closed = today <= day(dueMonth, dueDay);
   const endMonth = lastClosed + Number(!closed);
-  return { start: day(endMonth - 1, closingDay), end: day(endMonth, closingDay), closed };
+  return {
+    start: day(endMonth - 1, closingDay), end: day(endMonth, closingDay),
+    invoiceMonth: day(endMonth + dueOffset, dueDay).slice(0, 7), closed,
+  };
 }
 
 function calculate(cards, charges, today) {
@@ -73,7 +77,10 @@ function calculate(cards, charges, today) {
     if (!balance) continue;
     const amount = BigInt(charge.cents);
     balance.used += amount;
-    if (charge.date > balance.start && charge.date <= balance.end) balance.invoice += amount;
+    const belongsToInvoice = charge.date_is_card_due
+      ? charge.date.slice(0, 7) === balance.invoiceMonth
+      : charge.date > balance.start && charge.date <= balance.end;
+    if (belongsToInvoice) balance.invoice += amount;
   }
   const items = cards.map(card => {
     const limit = BigInt(card.creditLimit);
@@ -102,7 +109,7 @@ function cardsStore(run, prefix, amountExpression, today) {
   function* snapshot(userId, id) {
     const cards = yield ['SELECT ' + projection + ' FROM ' + table
       + ' WHERE user_id = ?' + (id ? ' AND id = ?' : '') + ' ORDER BY id', id ? [userId, id] : [userId]];
-    const charges = cards.length ? (yield ['SELECT card_id, CAST(date AS text) AS date, '
+    const charges = cards.length ? (yield ['SELECT card_id, CAST(date AS text) AS date, date_is_card_due, '
       + amountExpression + ' AS cents FROM ' + prefix + "transactions WHERE user_id = ?"
       + " AND card_id IS NOT NULL AND (status IS NULL OR status <> 'Pago')"
       + (id ? ' AND card_id = ?' : ''), id ? [userId, id] : [userId]]) : [];

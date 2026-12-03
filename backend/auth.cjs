@@ -5,7 +5,7 @@ const { readFile, mkdir } = require('node:fs/promises');
 const { createServer } = require('node:http');
 const { dirname, join } = require('node:path');
 const { promisify } = require('node:util');
-const { transactionFields, transactionStore, MAX_TRANSACTION_BODY, InstallmentGroupUnavailableError } = require('./transactions.cjs');
+const { CardDueDateUnavailableError, transactionFields, transactionStore, MAX_TRANSACTION_BODY, InstallmentGroupUnavailableError } = require('./transactions.cjs');
 const { CardUnavailableError, saoPauloDate } = require('./cards.cjs');
 const { callbackPath, challenge, failure, flowCookie, newFlow, readFlow, redirect } = require('./google-oauth.cjs');
 
@@ -642,6 +642,7 @@ function createHandler(store, { secure = false, postgres = false, expectedOrigin
         'Content-Type': asset[1], 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
       }).end(content);
     } catch (error) {
+      if (error instanceof CardDueDateUnavailableError) return json(response, 400, { error: 'invalid_transaction' });
       if (error instanceof CardUnavailableError) return json(response, 409, { error: 'card_unavailable' });
       if (error instanceof InstallmentGroupUnavailableError) {
         return json(response, 409, { error: 'installment_group_unavailable' });
