@@ -298,6 +298,10 @@ async function checkCardsApi(api, owner, other, checkUnscopedAccess, clearGroupI
   await checked(await call('transactions', 'POST', owner, invoiceSubscription), 201);
   const invoice = (await checked(await call('cards', 'GET', owner), 200)).items.find(card => card.id === invoiceCard.id);
   assert.equal(invoice.availableLimit, '-359.55');
+  await checked(await call('transactions', 'POST', owner, { ...invoiceSubscription, date: charge.date }), 201);
+  const updatedInvoice = (await checked(await call('cards', 'GET', owner), 200)).items.find(card => card.id === invoiceCard.id);
+  assert.equal(updatedInvoice.availableLimit, '-375.54');
+  assert.equal(updatedInvoice.currentInvoice, '31.98');
 }
 
 module.exports = { checkCardsApi };

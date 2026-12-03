@@ -76,9 +76,13 @@ function calculate(cards, charges, today) {
     const balance = balances.get(charge.card_id);
     if (!balance) continue;
     const amount = BigInt(charge.cents);
-    balance.used += amount;
+    const chargeMonth = charge.date.slice(0, 7);
+    const throughCurrentCycle = charge.date_is_card_due
+      ? chargeMonth <= balance.invoiceMonth
+      : charge.date <= balance.end;
+    if (!charge.is_recurring || throughCurrentCycle) balance.used += amount;
     const belongsToInvoice = charge.date_is_card_due
-      ? charge.date.slice(0, 7) === balance.invoiceMonth
+      ? chargeMonth === balance.invoiceMonth
       : charge.date > balance.start && charge.date <= balance.end;
     if (belongsToInvoice) balance.invoice += amount;
   }
@@ -109,7 +113,7 @@ function cardsStore(run, prefix, amountExpression, today) {
   function* snapshot(userId, id) {
     const cards = yield ['SELECT ' + projection + ' FROM ' + table
       + ' WHERE user_id = ?' + (id ? ' AND id = ?' : '') + ' ORDER BY id', id ? [userId, id] : [userId]];
-    const charges = cards.length ? (yield ['SELECT card_id, CAST(date AS text) AS date, date_is_card_due, '
+    const charges = cards.length ? (yield ['SELECT card_id, CAST(date AS text) AS date, date_is_card_due, is_recurring, '
       + amountExpression + ' AS cents FROM ' + prefix + "transactions WHERE user_id = ?"
       + " AND card_id IS NOT NULL AND (status IS NULL OR status <> 'Pago')"
       + (id ? ' AND card_id = ?' : ''), id ? [userId, id] : [userId]]) : [];
