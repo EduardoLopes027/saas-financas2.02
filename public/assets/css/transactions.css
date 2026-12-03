@@ -77,7 +77,10 @@
 
 .month-picker {
   gap: 0;
+  box-sizing: border-box;
+  width: 264px;
   max-width: 100%;
+  justify-content: space-between;
   padding-inline: 4px;
 }
 
@@ -96,6 +99,13 @@
   font-weight: 650;
   text-align: center;
   min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.month-picker button {
+  flex: none;
 }
 
 .month-picker button,
@@ -1046,8 +1056,9 @@
 
   .transactions-period-bar .month-picker {
     display: grid;
-    grid-template-columns: 44px auto minmax(0, max-content) 1fr 44px;
-    grid-template-areas: "previous icon label space next";
+    width: 100%;
+    grid-template-columns: 44px auto minmax(0, 1fr) 44px;
+    grid-template-areas: "previous icon label next";
     gap: 4px;
     padding: 0;
     box-shadow: none;
@@ -1059,7 +1070,7 @@
   .transactions-period-bar [data-month-label] {
     grid-area: label;
     padding: 0;
-    overflow-wrap: anywhere;
+    text-align: start;
   }
 
   .transactions-period-bar .month-picker button,
