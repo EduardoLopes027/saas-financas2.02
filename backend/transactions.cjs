@@ -14,6 +14,7 @@ const paymentMethods = new Set([
 ]);
 const transactionStatuses = new Set(['Pago', 'Pendente']);
 const recurrences = new Set(['Semanal', 'Mensal', 'Anual']);
+const CARD_SUBSCRIPTION_MONTHS = 24;
 const MAX_RECEIPT_BYTES = 5 * 1024 * 1024;
 const MAX_RECEIPT_BASE64 = 4 * Math.ceil(MAX_RECEIPT_BYTES / 3);
 const MAX_TRANSACTION_BODY = MAX_RECEIPT_BASE64 + 32 * 1024;
@@ -49,7 +50,7 @@ function transactionFields(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
   const {
     type, category, amount, date, description = '', paymentMethod, status,
-    destinationPaymentMethod, notes, recurrence, installments = 1, receipt, cardId,
+    destinationPaymentMethod, notes, recurrence, installments = 1, receipt, cardId, is_recurring = false,
   } = body;
   if (!categories.get(type)?.includes(category) || !isCalendarDate(date)
       || !Number.isSafeInteger(amount) || amount <= 0
@@ -62,6 +63,9 @@ function transactionFields(body) {
         : destinationPaymentMethod != null)
       || (notes != null && (typeof notes !== 'string' || notes.length > 2000))
       || (recurrence != null && !recurrences.has(recurrence))
+      || typeof is_recurring !== 'boolean'
+      || (is_recurring && (cardId == null || installments !== 1 || !description.trim()
+        || !occurrenceDate(date, 'Mensal', CARD_SUBSCRIPTION_MONTHS - 1)))
       || !Number.isInteger(installments) || installments < 1 || installments > (cardId == null ? 48 : 120)
       || (cardId != null && (!Number.isInteger(cardId) || cardId < 1 || cardId > 2147483647
         || type !== 'Despesa' || paymentMethod !== 'Cartão de crédito' || recurrence != null))
@@ -69,7 +73,8 @@ function transactionFields(body) {
       || (installments > 1 && !occurrenceDate(date, 'Mensal', installments - 1))) {
     return null;
   }
-  const fields = { type, category, amount, date, description: description.trim() || category };
+  const fields = { type, category, amount, date, description: is_recurring ? description : description.trim() || category };
+  if (is_recurring) fields.isRecurring = true;
   if (paymentMethod != null) fields.paymentMethod = paymentMethod;
   if (status != null) fields.status = status;
   if (cardId != null) fields.cardId = cardId;
@@ -114,7 +119,37 @@ function cardInstallmentDate(anchor, index, closingDay) {
   return nextDay.toISOString().slice(0, 10);
 }
 
+function subscriptionRow(fields, groupId, index, date) {
+  return { ...fields, date, installments: CARD_SUBSCRIPTION_MONTHS, installmentNumber: index + 1, installmentGroupId: groupId };
+}
+
+function nextTransactionRule(fields, first, closingDay) {
+  if (fields.isRecurring) {
+    const nextIndex = CARD_SUBSCRIPTION_MONTHS;
+    const ruleFields = { ...fields, installmentGroupId: first.installmentGroupId, subscriptionClosingDay: closingDay };
+    return { fields: ruleFields, index: nextIndex, date: ruleDate(ruleFields, nextIndex) };
+  }
+  if (fields.recurrence) return { fields, index: 1, date: ruleDate(fields, 1) };
+}
+
+function ruleDate(fields, index) {
+  return fields.isRecurring ? cardInstallmentDate(fields.date, index, fields.subscriptionClosingDay)
+    : occurrenceDate(fields.date, fields.recurrence, index);
+}
+
+function ruleRow(fields, index, date) {
+  return fields.isRecurring ? subscriptionRow(fields, fields.installmentGroupId, index, date)
+    : { ...fields, date };
+}
+
 function* transactionRows(fields, closingDay) {
+  if (fields.isRecurring) {
+    const installmentGroupId = randomUUID();
+    for (let index = 0; index < CARD_SUBSCRIPTION_MONTHS; index++) {
+      yield subscriptionRow(fields, installmentGroupId, index, cardInstallmentDate(fields.date, index, closingDay));
+    }
+    return;
+  }
   if (!(fields.installments > 1)) {
     yield fields;
     return;
@@ -219,7 +254,9 @@ function updateFields(current, body, maxAmount) {
   }
   const fields = transactionFields(merged);
   if (!fields || fields.amount > maxAmount) return null;
-  if (merged.description !== savedDescription) fields.description = savedDescription;
+  if (merged.description !== savedDescription || (current.isRecurring && !Object.hasOwn(body, 'description'))) {
+    fields.description = savedDescription;
+  }
   if (body.receipt === null) fields.receipt = null;
   return fields;
 }
@@ -274,6 +311,7 @@ function transactionStore(db) {
     }
     if (!has('card_id')) db.exec('ALTER TABLE transactions ADD COLUMN card_id INTEGER REFERENCES cards(id) ON DELETE SET NULL');
     if (!has('installment_group_id')) db.exec('ALTER TABLE transactions ADD COLUMN installment_group_id TEXT');
+    if (!has('is_recurring')) db.exec('ALTER TABLE transactions ADD COLUMN is_recurring INTEGER NOT NULL DEFAULT 0 CHECK (is_recurring IN (0, 1))');
     db.exec(`
       CREATE INDEX IF NOT EXISTS transactions_user_installment_group
         ON transactions(user_id, installment_group_id, installment_number) WHERE installment_group_id IS NOT NULL;
@@ -306,7 +344,7 @@ function transactionStore(db) {
     SELECT t.id, type, category, amount, date, description, payment_method AS paymentMethod, status,
       destination_payment_method AS destinationPaymentMethod, notes, recurrence,
       installments, installment_number AS installmentNumber, t.card_id AS cardId,
-      installment_group_id AS installmentGroupId,
+      installment_group_id AS installmentGroupId, NULLIF(t.is_recurring, 0) AS isRecurring,
       r.name AS receiptName, r.mime_type AS receiptMimeType, length(r.bytes) AS receiptSize
     FROM transactions t LEFT JOIN transaction_receipts r ON r.transaction_id = t.id
     `;
@@ -319,8 +357,8 @@ function transactionStore(db) {
   const deleteReceipt = db.prepare('DELETE FROM transaction_receipts WHERE transaction_id = ?');
   const insert = db.prepare(`
     INSERT INTO transactions (user_id, type, category, amount, date, description, payment_method, status,
-      destination_payment_method, notes, recurrence, installments, installment_number, card_id, installment_group_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      destination_payment_method, notes, recurrence, installments, installment_number, card_id, installment_group_id, is_recurring)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const remove = db.prepare('DELETE FROM transactions WHERE id = ? AND user_id = ?');
   const removeGroup = db.prepare(`DELETE FROM transactions
@@ -339,13 +377,15 @@ function transactionStore(db) {
     WHERE t.user_id = ? AND t.id = ?
   `);
   const saveRule = db.prepare(`
-    INSERT INTO transaction_recurrences (user_id, fields, next_index, next_date) VALUES (?, ?, 1, ?)
+    INSERT INTO transaction_recurrences (user_id, fields, next_index, next_date) VALUES (?, ?, ?, ?)
   `);
   const dueRules = db.prepare(`
     SELECT id, fields, next_index, next_date FROM transaction_recurrences
     WHERE user_id = ? AND next_date <= ?
   `);
   const advanceRule = db.prepare('UPDATE transaction_recurrences SET next_index = ?, next_date = ? WHERE id = ?');
+  const stopSubscription = db.prepare(`UPDATE transaction_recurrences SET next_date = NULL
+    WHERE user_id = ? AND json_extract(fields, '$.installmentGroupId') = ?`);
 
   const usableCard = db.prepare('SELECT closing_day FROM cards WHERE user_id = ? AND id = ? AND is_locked = 0 AND active = 1');
   function checkCard(userId, previous, fields) {
@@ -358,16 +398,34 @@ function transactionStore(db) {
   function insertItem(userId, fields) {
     const { type, category, amount, date, description, paymentMethod = null, status = null,
       destinationPaymentMethod = null, notes = null, recurrence = null, installments = null,
-      installmentNumber = null, cardId = null, installmentGroupId = null } = fields;
+      installmentNumber = null, cardId = null, installmentGroupId = null, isRecurring = false } = fields;
     const { lastInsertRowid: id } = insert.run(userId, type, category, amount, date, description,
-      paymentMethod, status, destinationPaymentMethod, notes, recurrence, installments, installmentNumber, cardId, installmentGroupId);
+      paymentMethod, status, destinationPaymentMethod, notes, recurrence, installments, installmentNumber, cardId, installmentGroupId,
+      Number(isRecurring));
     return { id, ...fields };
   }
 
   function itemFromRow({ receiptName, receiptMimeType, receiptSize, ...row }) {
     const item = Object.fromEntries(Object.entries(row).filter(([, value]) => value !== null));
+    if (item.isRecurring) item.isRecurring = true;
     if (receiptName !== null) item.receipt = { name: receiptName, mimeType: receiptMimeType, size: receiptSize };
     return item;
+  }
+
+  function materialize(userId, today = localDate()) {
+    if (dueRules.get(userId, today)) atomic(() => {
+      for (const rule of dueRules.all(userId, today)) {
+        const fields = JSON.parse(rule.fields);
+        let index = rule.next_index;
+        let date = rule.next_date;
+        if (fields.isRecurring && !cardClosing.get(userId, fields.cardId)) date = null;
+        while (date && date <= today) {
+          insertItem(userId, ruleRow(fields, index, date));
+          date = ruleDate(fields, ++index);
+        }
+        advanceRule.run(index, date, rule.id);
+      }
+    });
   }
 
   return {
@@ -409,6 +467,7 @@ function transactionStore(db) {
         }
         if (scope === 'single') return remove.run(id, userId).changes > 0;
         if (!groupId) throw new InstallmentGroupUnavailableError();
+        if (item.isRecurring) stopSubscription.run(userId, groupId);
         const from = scope === 'upcoming' ? (legacy?.number ?? item.installmentNumber) : 1;
         return removeGroup.run(userId, groupId, from).changes > 0;
       });
@@ -416,19 +475,9 @@ function transactionStore(db) {
     receipt(userId, id) {
       return findReceipt.get(userId, id);
     },
-    list(userId, today = localDate()) {
-      if (dueRules.get(userId, today)) atomic(() => {
-        for (const rule of dueRules.all(userId, today)) {
-          const fields = JSON.parse(rule.fields);
-          let index = rule.next_index;
-          let date = rule.next_date;
-          while (date && date <= today) {
-            insertItem(userId, { ...fields, date });
-            date = occurrenceDate(fields.date, fields.recurrence, ++index);
-          }
-          advanceRule.run(index, date, rule.id);
-        }
-      });
+    materialize,
+    list(userId, today) {
+      materialize(userId, today);
       return list.all(userId).map(itemFromRow);
     },
     create(userId, { receipt, ...fields }) {
@@ -439,9 +488,8 @@ function transactionStore(db) {
           const inserted = insertItem(userId, row);
           item ??= inserted;
         }
-        if (fields.recurrence) {
-          saveRule.run(userId, JSON.stringify(fields), occurrenceDate(fields.date, fields.recurrence, 1));
-        }
+        const rule = nextTransactionRule(fields, item, card?.closing_day);
+        if (rule) saveRule.run(userId, JSON.stringify(rule.fields), rule.index, rule.date);
         if (receipt) {
           const { name, mimeType, bytes } = receipt;
           saveReceipt.run(item.id, name, mimeType, bytes);
@@ -454,4 +502,5 @@ function transactionStore(db) {
 }
 
 module.exports = { transactionFields, transactionStore, MAX_TRANSACTION_BODY, occurrenceDate, localDate, transactionRows,
-  updateFields, legacyInstallmentBase, resolveLegacyInstallments, InstallmentGroupUnavailableError };
+  updateFields, legacyInstallmentBase, resolveLegacyInstallments, InstallmentGroupUnavailableError,
+  nextTransactionRule, ruleDate, ruleRow };

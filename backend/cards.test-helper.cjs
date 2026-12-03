@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { saoPauloDate } = require('./cards.cjs');
 
-async function checkCardsApi(api, owner, other, checkUnscopedAccess, clearGroupId) {
+async function checkCardsApi(api, owner, other, checkUnscopedAccess, clearGroupId, materializeAt) {
   const today = saoPauloDate();
   const closingDay = Number(today.slice(-2));
   const fields = {
@@ -225,6 +225,71 @@ async function checkCardsApi(api, owner, other, checkUnscopedAccess, clearGroupI
   await checked(await call('cards/' + groupCard.id, 'DELETE', owner), 200);
   assert.equal((await remove(detached, 'all')).status, 204);
   assert.ok((await readRows()).some(row => row.id === ambiguous.id));
+
+  const { item: subscriptionCard } = await checked(await call('cards', 'POST', owner, { ...fields, closingDay: 30 }), 201);
+  const subscription = {
+    ...charge, cardId: subscriptionCard.id, date: '2028-01-31', description: '  Streaming (mensal)  ',
+    amount: 1599, is_recurring: true,
+  };
+  delete subscription.installments;
+  await checked(await call('transactions', 'POST', owner, { ...subscription, installments: 2 }), 400);
+  await checked(await call('transactions', 'POST', owner, { ...subscription, cardId: null }), 400);
+  await checked(await call('transactions', 'POST', owner, { ...subscription, is_recurring: 'true' }), 400);
+  await checked(await call('transactions', 'POST', other, subscription), 409);
+  const { item: firstSubscription } = await checked(await call('transactions', 'POST', owner, subscription), 201);
+  const { item: separateSubscription } = await checked(await call('transactions', 'POST', owner, subscription), 201);
+  const { item: ordinary } = await checked(await call('transactions', 'POST', owner, { ...subscription, is_recurring: false }), 201);
+  assert.equal(firstSubscription.isRecurring, true);
+  assert.equal(firstSubscription.description, subscription.description);
+  assert.equal(ordinary.isRecurring, undefined);
+  assert.equal(ordinary.installmentGroupId, undefined);
+  const subscriptionRows = (await readRows()).filter(row => row.installmentGroupId === firstSubscription.installmentGroupId).reverse();
+  assert.equal(subscriptionRows.length, 24);
+  assert.ok(subscriptionRows.every((row, index) => row.isRecurring === true && row.amount === 1599
+    && row.description === subscription.description && row.installmentNumber === index + 1));
+  assert.deepEqual(subscriptionRows.slice(0, 3).map(row => row.date), ['2028-01-31', '2028-03-01', '2028-03-31']);
+  assert.equal(subscriptionRows.at(-1).date, '2029-12-31');
+  assert.equal((await remove(subscriptionRows[1], 'upcoming', other)).status, 404);
+  assert.equal((await remove(subscriptionRows[0])).status, 204);
+  assert.equal((await readRows()).filter(row => row.installmentGroupId === firstSubscription.installmentGroupId).length, 23);
+  assert.equal((await remove(subscriptionRows[2], 'upcoming')).status, 204);
+  assert.equal((await readRows()).filter(row => row.installmentGroupId === firstSubscription.installmentGroupId).length, 1);
+  assert.equal((await remove(subscriptionRows[1], 'all')).status, 204);
+  const afterSubscription = await readRows();
+  assert.ok(afterSubscription.every(row => row.installmentGroupId !== firstSubscription.installmentGroupId));
+  assert.equal(afterSubscription.filter(row => row.installmentGroupId === separateSubscription.installmentGroupId).length, 24);
+  assert.ok(afterSubscription.some(row => row.id === ordinary.id));
+
+  const { item: cancelled } = await checked(await call('transactions', 'POST', owner, subscription), 201);
+  assert.equal((await remove(cancelled, 'all')).status, 204);
+  const { item: cancelledUpcoming } = await checked(await call('transactions', 'POST', owner, subscription), 201);
+  const { item: continuing } = await checked(await call('transactions', 'POST', owner, subscription), 201);
+  const inGroup = async item => (await readRows()).filter(row => row.installmentGroupId === item.installmentGroupId);
+  const cutoff = (await inGroup(cancelledUpcoming)).find(row => row.installmentNumber === 2);
+  assert.equal((await remove(cutoff, 'upcoming')).status, 204);
+  for (const row of await inGroup(continuing)) assert.equal((await remove(row, 'single')).status, 204);
+  assert.equal((await inGroup(continuing)).length, 0);
+  await materializeAt('2030-03-01');
+  await materializeAt('2030-03-01');
+  const renewed = await inGroup(continuing);
+  assert.deepEqual(renewed.map(row => [row.installmentNumber, row.date, row.amount, row.isRecurring]), [
+    [26, '2030-03-01', 1599, true], [25, '2030-01-31', 1599, true],
+  ]);
+  assert.equal((await remove(renewed[0], 'single')).status, 204);
+  await materializeAt('2030-03-31');
+  assert.deepEqual((await inGroup(continuing)).map(row => row.installmentNumber), [27, 25]);
+  assert.equal((await inGroup(firstSubscription)).length, 0);
+  assert.equal((await inGroup(cancelled)).length, 0);
+  assert.deepEqual((await inGroup(cancelledUpcoming)).map(row => row.installmentNumber), [1]);
+  assert.equal((await inGroup(separateSubscription)).length, 27);
+
+  // Reading the Cards invoice must materialize the due charge without first reading transactions.
+  const invoiceStart = (Number(today.slice(0, 4)) - 2) + today.slice(4, 8) + '01';
+  const { item: invoiceCard } = await checked(await call('cards', 'POST', owner, { ...fields, dueDay: closingDay }), 201);
+  const invoiceSubscription = { ...subscription, cardId: invoiceCard.id, date: invoiceStart };
+  await checked(await call('transactions', 'POST', owner, invoiceSubscription), 201);
+  const invoice = (await checked(await call('cards', 'GET', owner), 200)).items.find(card => card.id === invoiceCard.id);
+  assert.equal(invoice.availableLimit, '-359.55');
 }
 
 module.exports = { checkCardsApi };

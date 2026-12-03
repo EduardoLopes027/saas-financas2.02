@@ -56,6 +56,7 @@ function demoCardCycle(today, card){
 }
 
 const demoCardCents = amount => BigInt(String(amount).replace('.',''));
+const demoSubscriptionMonths = 24;
 const cardInstallmentAmount = (total,count,index) => Math.floor(total/count) + (index === 0 ? total%count : 0);
 
 function cardInstallmentDate(date,index,closingDay){
@@ -151,6 +152,13 @@ function mountCards(focus){
             <button type="button" class="cards-editor-close" data-card-action="close-purchase" aria-label="Fechar formulário de compra">×</button>
           </div>
           <fieldset>
+            <fieldset class="cards-purchase-kind">
+              <legend>Tipo de lançamento</legend>
+              <div>
+                <label><input type="radio" name="purchaseKind" value="purchase" checked><span>Compra à vista / parcelada</span></label>
+                <label><input type="radio" name="purchaseKind" value="recurring"><span>Assinatura / Recorrente mensal</span></label>
+              </div>
+            </fieldset>
             <label>Descrição da compra<input name="description" required maxlength="80" placeholder="Ex: Supermercado, iFood, Amazon..."></label>
             <div class="cards-form-pair">
               <label>Cartão selecionado<select name="cardId" required aria-describedby="cards-purchase-hint"></select></label>
@@ -159,11 +167,11 @@ function mountCards(focus){
             <p id="cards-purchase-hint"></p>
             <label>Valor total da compra<input name="amount" required inputmode="numeric" maxlength="24" placeholder="R$ 0,00"></label>
             <div class="cards-alert cards-installment-summary">
-              <div><strong>Parcelamento</strong><output></output></div>
+              <div><strong data-purchase-summary-title>Parcelamento</strong><output></output></div>
               <p>As parcelas serão lançadas automaticamente nas próximas faturas.</p>
             </div>
             <div class="cards-form-pair">
-              <label>Parcelas<input type="number" name="installments" min="1" max="120" step="1" value="1"></label>
+              <label data-purchase-installments>Parcelas<input type="number" name="installments" min="1" max="120" step="1" value="1"></label>
               <label>Data da compra<input name="date" type="date" min="0001-01-01" max="9999-12-31" required></label>
             </div>
             <button type="submit" class="cards-primary" data-purchase-submit disabled>${cardIcon('check_circle')} Lançar na Fatura</button>
@@ -228,14 +236,28 @@ function mountCards(focus){
   const retry = find('[data-card-action="retry"]');
   const error = editor.querySelector('.cards-error');
   const installmentField = purchaseFields.installments;
+  const recurringPurchase = () => purchaseFields.purchaseKind.value === 'recurring';
+  const purchaseSummary = purchase.querySelector('.cards-installment-summary');
   function purchaseInstallments(){
     return installmentField.validity.valid && installmentField.value ? installmentField.valueAsNumber : 1;
   }
   function updateInstallments(){
     const cents = parseCents(purchaseFields.amount.value) ?? 0;
+    const recurring = recurringPurchase();
+    installmentField.disabled = recurring;
+    installmentField.closest('label').hidden = recurring;
+    purchaseSummary.querySelector('[data-purchase-summary-title]').hidden = recurring;
+    purchaseSummary.querySelector('p').textContent = recurring
+      ? 'Será lançada automaticamente nas faturas mensais até você cancelar.'
+      : 'As parcelas serão lançadas automaticamente nas próximas faturas.';
+    const output = purchaseSummary.querySelector('output');
+    if(recurring){
+      output.value = 'Cobrança recorrente · R$ '+formatEntryAmount(cents)+'/mês';
+      return;
+    }
     const count = purchaseInstallments();
     const amount = 'R$ '+formatEntryAmount(Math.round(cents/count));
-    purchase.querySelector('output').value = count+'x de '+amount+(count === 1 ? ' à vista' : ' sem juros');
+    output.value = count+'x de '+amount+(count === 1 ? ' à vista' : ' sem juros');
   }
   function resetPurchase(){
     purchase.reset();
@@ -404,7 +426,8 @@ function mountCards(focus){
     const values = new FormData(purchase);
     const cardId = Number(values.get('cardId'));
     const amount = parseCents(values.get('amount'));
-    const installments = purchaseInstallments();
+    const recurring = recurringPurchase();
+    const installments = recurring ? 1 : purchaseInstallments();
     const date = values.get('date');
     const description = values.get('description').trim();
     const category = values.get('category');
@@ -416,10 +439,11 @@ function mountCards(focus){
     if(!card) return reject('Selecione um cartão ativo e desbloqueado.','cardId');
     if(!description) return reject('Informe a descrição da compra.','description');
     if(!categories.Despesa.includes(category)) return reject('Selecione uma categoria de despesa.','category');
-    if(amount === null || amount < installments) return reject('Informe pelo menos R$ 0,01 por parcela.','amount');
+    if(amount === null || amount < installments) return reject(recurring
+      ? 'Informe um valor mensal de pelo menos R$ 0,01.' : 'Informe pelo menos R$ 0,01 por parcela.','amount');
     if(!purchaseFields.date.validity.valid || cardInstallmentDate(date,installments-1,card.closingDay).startsWith('+')) return reject('Informe uma data válida para todas as parcelas.','date');
     const record = {type:'Despesa',paymentMethod:'Cartão de crédito',status:'Pendente',
-      cardId,amount,installments,date,description,category};
+      cardId,amount,date,description,category,...(recurring ? {is_recurring:true} : {installments})};
     busy = true;
     purchaseControls.disabled = true;
     purchaseClose.disabled = true;
@@ -430,7 +454,13 @@ function mountCards(focus){
       let listReady = true;
       if(appMode === 'demo'){
         if(scenario.value === 'empty'){entries = [];scenario.value = 'normal';}
-        const batch = demoBatch(record);
+        const {is_recurring, ...demoRecord} = record;
+        const batch = demoBatch(recurring ? {...demoRecord,installments:demoSubscriptionMonths} : demoRecord);
+        if(recurring) batch.forEach((entry,index)=>{
+          entry.amount = amount;
+          entry.date = cardInstallmentDate(date,index,card.closingDay);
+          entry.isRecurring = true;
+        });
         if(installments > 1) batch.forEach((entry,index)=>{
           entry.amount = cardInstallmentAmount(amount,installments,index);
           entry.date = cardInstallmentDate(date,index,card.closingDay);
@@ -443,7 +473,7 @@ function mountCards(focus){
         const batch = (payload?.items ?? [payload?.item]).filter(Boolean).map(requireTransaction);
         const saved = new Map(batch.map(item=>[item.id,item]));
         entries = entries.filter(item=>!saved.has(item.id)).concat(batch.filter(item=>!deletingTransactionIds.has(item.id)));
-        if(batch.length < installments){
+        if(recurring || batch.length < installments){
           try{
             const list = await apiRequest('/api/transactions');
             if(accountEpoch !== epoch) return;

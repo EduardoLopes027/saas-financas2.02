@@ -6,7 +6,7 @@ const { createServer } = require('node:http');
 const { dirname, join } = require('node:path');
 const { promisify } = require('node:util');
 const { transactionFields, transactionStore, MAX_TRANSACTION_BODY, InstallmentGroupUnavailableError } = require('./transactions.cjs');
-const { CardUnavailableError } = require('./cards.cjs');
+const { CardUnavailableError, saoPauloDate } = require('./cards.cjs');
 const { callbackPath, challenge, failure, flowCookie, newFlow, readFlow, redirect } = require('./google-oauth.cjs');
 
 const {
@@ -609,6 +609,7 @@ function createHandler(store, { secure = false, postgres = false, expectedOrigin
         }
         case 'GET /api/cards': {
           const { id } = await requireSession(request);
+          await transactions.materialize(id, saoPauloDate());
           return json(response, 200, await cards.list(id));
         }
         case 'POST /api/cards': {

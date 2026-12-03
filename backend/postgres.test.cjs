@@ -246,7 +246,8 @@ test('PostgreSQL descartável com papel restrito: autenticação, Google OAuth, 
   assert.ok(profileStart > 0);
   const legacySchema = schema.slice(0, profileStart)
     .replace('installments BETWEEN 2 AND 120', 'installments BETWEEN 2 AND 48')
-    .replace('  installment_group_id uuid,\n', '');
+    .replace('  installment_group_id uuid,\n', '')
+    .replace('  is_recurring boolean NOT NULL DEFAULT false,\n', '');
   await db.exec(legacySchema + 'COMMIT;');
   await db.exec(migration);
   await db.exec(migration);
@@ -268,6 +269,9 @@ test('PostgreSQL descartável com papel restrito: autenticação, Google OAuth, 
   const groupMigration = await readFile(join(__dirname, '../supabase/migrations/20261201010000_card_installment_groups.sql'), 'utf8');
   await db.exec(groupMigration);
   await db.exec(groupMigration);
+  const subscriptionMigration = await readFile(join(__dirname, '../supabase/migrations/20261201020000_card_subscriptions.sql'), 'utf8');
+  await db.exec(subscriptionMigration);
+  await db.exec(subscriptionMigration);
   await db.exec(schema);
   const [permissions] = (await db.query(`
     SELECT has_schema_privilege('anon','finflow_private','USAGE') AS anon,
@@ -406,7 +410,7 @@ test('PostgreSQL descartável com papel restrito: autenticação, Google OAuth, 
     const [row] = await sql.unsafe('SELECT count(*)::integer AS count FROM finflow_private.cards');
     assert.equal(row.count, 0);
   }, groupId => sql.unsafe(`UPDATE finflow_private.transactions SET installment_group_id=NULL
-    WHERE user_id=$1 AND installment_group_id=$2`, [user.id, groupId]));
+    WHERE user_id=$1 AND installment_group_id=$2`, [user.id, groupId]), date => store.transactions.materialize(user.id, date));
   assert.equal((await api('auth/logout', { method: 'POST', cookie: a, body: { expectedUserId: user.id } })).status, 204);
   assert.equal((await api('auth/session', { cookie: a })).status, 401);
   assert.equal((await api('auth/session', { cookie: b })).status, 200);

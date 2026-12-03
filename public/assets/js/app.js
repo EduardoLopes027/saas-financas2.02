@@ -503,6 +503,9 @@ function cardInstallment(item){
   const group = item.installmentGroupId;
   const suffix = /\s*\((\d+)\/(\d+)\)\s*$/.exec(item.description);
   const number = Number(item.installmentNumber ?? suffix?.[1]);
+  if(item.isRecurring === true && group != null && Number.isInteger(number) && number > 0){
+    return {group,number,recurring:true};
+  }
   const count = Number(item.installments ?? suffix?.[2]);
   if(!Number.isInteger(number) || !Number.isInteger(count) || count < 2 || number < 1 || number > count) return null;
   if(group == null && !suffix && item.cardId == null) return null;
@@ -571,7 +574,9 @@ async function deleteTransaction(dialog, button){
       dialog.removeAttribute('aria-busy');
       const groupUnavailable = scope !== 'single' && error.status === 409 && error.code === 'installment_group_unavailable';
       alert.textContent = groupUnavailable
-        ? 'Não foi possível identificar a série de parcelas. Para excluir a parcela selecionada, escolha “Excluir somente esta parcela”.'
+        ? series?.recurring
+          ? 'Não foi possível identificar a série recorrente. Para excluir o lançamento selecionado, escolha “Excluir somente este mês”.'
+          : 'Não foi possível identificar a série de parcelas. Para excluir a parcela selecionada, escolha “Excluir somente esta parcela”.'
         : 'Não foi possível excluir o lançamento. Tente novamente.';
       confirmation.disabled = false;
       cancel.disabled = false;
@@ -611,7 +616,8 @@ async function deleteTransaction(dialog, button){
   }
   transactionDeleteNotice(alreadyUnavailable ? 'O lançamento já estava indisponível.'
     : listUnavailable ? 'Exclusão concluída. Não foi possível confirmar se a lista está atualizada.'
-    : scope === 'single' ? 'Lançamento excluído.' : 'Parcelas excluídas.',listUnavailable);
+    : scope === 'single' ? 'Lançamento excluído.'
+    : series?.recurring ? 'Cobranças recorrentes excluídas.' : 'Parcelas excluídas.',listUnavailable);
 }
 
 function confirmTransactionDeletion(button, dialog){
@@ -632,8 +638,15 @@ function confirmTransactionDeletion(button, dialog){
   scopeField.hidden = !series;
   scopeField.disabled = false;
   scopeField.querySelector('[value="single"]').checked = true;
+  scopeField.querySelector('[data-delete-scope-title]').textContent =
+    series?.recurring ? 'Quais cobranças deseja excluir?' : 'Quais parcelas deseja excluir?';
+  scopeField.querySelector('[data-delete-single-label]').textContent =
+    series?.recurring ? 'Excluir somente este mês' : 'Excluir somente esta parcela';
+  scopeField.querySelector('[data-delete-upcoming-label]').textContent =
+    series?.recurring ? 'Excluir este mês e os próximos' : 'Excluir esta e as próximas parcelas';
   scopeField.querySelector('[data-delete-all-label]').textContent =
-    series ? 'Excluir todas as parcelas (' + series.count + ')' : 'Excluir todas as parcelas';
+    series?.recurring ? 'Excluir toda a série recorrente'
+      : series ? 'Excluir todas as parcelas (' + series.count + ')' : 'Excluir todas as parcelas';
   dialog.querySelector('.transactions-delete-error').textContent = '';
   const confirmation = dialog.querySelector('[data-delete-confirm]');
   confirmation.disabled = false;

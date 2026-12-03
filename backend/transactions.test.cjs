@@ -157,6 +157,13 @@ test('lançamentos persistem e ficam isolados entre duas contas', async t => {
     } finally {
       db.close();
     }
+  }, date => {
+    const db = new DatabaseSync(databasePath);
+    try {
+      transactionStore(db).materialize(a.id, date);
+    } finally {
+      db.close();
+    }
   });
 
   const sessionA = await (await api('/api/auth/session', { cookie: a.cookie })).json();

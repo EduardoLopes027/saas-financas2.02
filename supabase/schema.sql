@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS finflow_private.transactions (
   installments integer CHECK (installments BETWEEN 2 AND 120),
   installment_number integer,
   installment_group_id uuid,
+  is_recurring boolean NOT NULL DEFAULT false,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (user_id, id),
@@ -230,6 +231,12 @@ COMMENT ON COLUMN finflow_private.cards.credit_limit IS 'Integer BRL cents';
 
 ALTER TABLE finflow_private.transactions ADD COLUMN IF NOT EXISTS card_id integer;
 ALTER TABLE finflow_private.transactions ADD COLUMN IF NOT EXISTS installment_group_id uuid;
+ALTER TABLE finflow_private.transactions ADD COLUMN IF NOT EXISTS is_recurring boolean NOT NULL DEFAULT false;
+ALTER TABLE finflow_private.transactions
+  DROP CONSTRAINT IF EXISTS transactions_check1,
+  ADD CONSTRAINT transactions_check1 CHECK ((installments IS NULL AND installment_number IS NULL AND NOT is_recurring)
+    OR (installments IS NOT NULL AND installment_number IS NOT NULL
+      AND installment_number >= 1 AND (is_recurring OR installment_number <= installments) AND recurrence IS NULL));
 CREATE INDEX IF NOT EXISTS transactions_user_installment_group
   ON finflow_private.transactions(user_id, installment_group_id, installment_number)
   WHERE installment_group_id IS NOT NULL;

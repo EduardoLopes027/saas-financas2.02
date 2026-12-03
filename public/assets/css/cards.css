@@ -157,6 +157,28 @@
 .cards-installment-summary output { background: var(--cards-tint); border-radius: 999px; padding: 3px 9px; overflow-wrap: anywhere; }
 .cards-installment-summary p { color: var(--cards-muted); }
 .cards-purchase-form button:disabled { opacity: .55; cursor: default; }
+.cards-purchase-form [data-purchase-installments][hidden] { display: none; }
+.cards-purchase-kind legend { margin-bottom: 6px; font-size: .85rem; font-weight: 650; }
+.cards-purchase-kind > div {
+  display: grid;
+  grid-template-columns: repeat(2,minmax(0,1fr));
+  gap: 4px;
+  padding: 4px;
+  border-radius: 14px;
+  background: var(--cards-field);
+}
+.cards-purchase-form .cards-purchase-kind label { position: relative; cursor: pointer; }
+.cards-purchase-kind input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.cards-purchase-kind label > span {
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  padding: 6px;
+  border-radius: 10px;
+  text-align: center;
+}
+.cards-purchase-kind input:checked + span { background: var(--cards-accent); color: var(--cards-on-accent); }
+.cards-purchase-kind input:focus-visible + span { outline: 2px solid var(--cards-accent); outline-offset: 2px; }
 .cards-purchase-form input[type="number"][name="installments"] {
   -moz-appearance: textfield;
   appearance: textfield;

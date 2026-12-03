@@ -1,8 +1,8 @@
 'use strict';
 
 const { X509Certificate } = require('node:crypto');
-const { occurrenceDate, localDate, transactionRows, updateFields,
-  legacyInstallmentBase, resolveLegacyInstallments, InstallmentGroupUnavailableError } = require('./transactions.cjs');
+const { localDate, transactionRows, updateFields, legacyInstallmentBase, resolveLegacyInstallments,
+  InstallmentGroupUnavailableError, nextTransactionRule, ruleDate, ruleRow } = require('./transactions.cjs');
 
 const { cardsStore, needsCardCheck, saoPauloDate, CardUnavailableError } = require('./cards.cjs');
 
@@ -25,7 +25,7 @@ const columns = `t.id, t.type, t.category, (t.amount * 100)::bigint AS amount, t
   t.description, t.payment_method AS "paymentMethod", t.status,
   t.destination_payment_method AS "destinationPaymentMethod", t.notes, t.recurrence,
   t.installments, t.installment_number AS "installmentNumber", t.card_id AS "cardId",
-  t.installment_group_id AS "installmentGroupId"`;
+  t.installment_group_id AS "installmentGroupId", NULLIF(t.is_recurring, false) AS "isRecurring"`;
 const receiptColumns = `r.name AS "receiptName", r.mime_type AS "receiptMimeType",
   octet_length(r.bytes) AS "receiptSize"`;
 const joinReceipt = `LEFT JOIN ${schema}.transaction_receipts r
@@ -61,10 +61,10 @@ async function ensureReferences(query, userId, fields) {
 async function insertItem(query, userId, fields) {
   const [row] = await query.unsafe(`INSERT INTO ${schema}.transactions AS t
     (user_id, type, category, amount, date, description, payment_method, status,
-      destination_payment_method, notes, recurrence, installments, installment_number, card_id, installment_group_id)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING ${columns}`,
+      destination_payment_method, notes, recurrence, installments, installment_number, card_id, installment_group_id, is_recurring)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING ${columns}`,
   [userId, ...mutableValues(fields), fields.recurrence ?? null, fields.installments ?? null,
-    fields.installmentNumber ?? null, fields.cardId ?? null, fields.installmentGroupId ?? null]);
+    fields.installmentNumber ?? null, fields.cardId ?? null, fields.installmentGroupId ?? null, fields.isRecurring ?? false]);
   return itemFromRow(row);
 }
 
@@ -151,6 +151,28 @@ async function postgresStore(databaseUrl, ca) {
 }
 
 function createStore(sql) {
+  async function materialize(userId, today = localDate()) {
+    await sql.begin(async query => {
+      await lockCards(query, userId);
+      const rules = await query.unsafe(`SELECT id, fields, next_index, next_date::text AS next_date
+        FROM ${schema}.recurring_rules WHERE user_id=$1 AND next_date <= $2 ORDER BY id FOR UPDATE`, [userId, today]);
+      for (const rule of rules) {
+        const fields = typeof rule.fields === 'string' ? JSON.parse(rule.fields) : rule.fields;
+        let index = rule.next_index;
+        let date = rule.next_date;
+        if (fields.isRecurring) {
+          const [card] = await query.unsafe(`SELECT id FROM ${schema}.cards WHERE user_id=$1 AND id=$2`, [userId, fields.cardId]);
+          if (!card) date = null;
+        }
+        while (date && date <= today) {
+          await insertItem(query, userId, ruleRow(fields, index, date));
+          date = ruleDate(fields, ++index);
+        }
+        await query.unsafe(`UPDATE ${schema}.recurring_rules SET next_index=$1, next_date=$2
+          WHERE user_id=$3 AND id=$4`, [index, date, userId, rule.id]);
+      }
+    });
+  }
   const activeUserId = `SELECT user_id FROM ${schema}.sessions WHERE token_hash = $1 AND expires_at > $2`;
   const profileColumns = `u.id, u.email, u.name, u.salary_day, u.phone, u.payday_rule, u.payday_day,
     u.theme, u.carry_over, u.amount_mask, u.currency, u.created_at, u.updated_at, u.avatar_url, u.avatar_google_suppressed,
@@ -350,25 +372,12 @@ function createStore(sql) {
       return next.value;
     }), schema + '.', '(amount * 100)::bigint', saoPauloDate),
     transactions: {
-      async list(userId, today = localDate()) {
-        return sql.begin(async query => {
-          const rules = await query.unsafe(`SELECT id, fields, next_index, next_date::text AS next_date
-            FROM ${schema}.recurring_rules WHERE user_id = $1 AND next_date <= $2 ORDER BY id FOR UPDATE`, [userId, today]);
-          for (const rule of rules) {
-            const fields = typeof rule.fields === 'string' ? JSON.parse(rule.fields) : rule.fields;
-            let index = rule.next_index;
-            let date = rule.next_date;
-            while (date && date <= today) {
-              await insertItem(query, userId, { ...fields, date });
-              date = occurrenceDate(fields.date, fields.recurrence, ++index);
-            }
-            await query.unsafe(`UPDATE ${schema}.recurring_rules SET next_index=$1, next_date=$2
-              WHERE user_id=$3 AND id=$4`, [index, date, userId, rule.id]);
-          }
-          const rows = await query.unsafe(`SELECT ${columns}, ${receiptColumns} FROM ${schema}.transactions t
-            ${joinReceipt} WHERE t.user_id=$1 ORDER BY t.date DESC, t.id DESC`, [userId]);
-          return rows.map(itemFromRow);
-        });
+      materialize,
+      async list(userId, today) {
+        await materialize(userId, today);
+        const rows = await sql.unsafe(`SELECT ${columns}, ${receiptColumns} FROM ${schema}.transactions t
+          ${joinReceipt} WHERE t.user_id=$1 ORDER BY t.date DESC, t.id DESC`, [userId]);
+        return rows.map(itemFromRow);
       },
       async create(userId, { receipt, ...fields }) {
         return sql.begin(async query => {
@@ -383,10 +392,10 @@ function createStore(sql) {
             const inserted = await insertItem(query, userId, row);
             item ??= inserted;
           }
-          if (fields.recurrence) {
-            await query.unsafe(`INSERT INTO ${schema}.recurring_rules (user_id, fields, next_date)
-              VALUES ($1,$2::jsonb,$3)`,
-            [userId, JSON.stringify(fields), occurrenceDate(fields.date, fields.recurrence, 1)]);
+          const rule = nextTransactionRule(fields, item, card?.closing_day);
+          if (rule) {
+            await query.unsafe(`INSERT INTO ${schema}.recurring_rules (user_id, fields, next_index, next_date)
+              VALUES ($1,$2::text::jsonb,$3,$4)`, [userId, JSON.stringify(rule.fields), rule.index, rule.date]);
           }
           await saveReceipt(query, userId, item, receipt);
           return item;
@@ -449,6 +458,10 @@ function createStore(sql) {
             return rows.length > 0;
           }
           if (!groupId) throw new InstallmentGroupUnavailableError();
+          if (item.isRecurring) {
+            await query.unsafe(`UPDATE ${schema}.recurring_rules SET next_date=NULL
+              WHERE user_id=$1 AND fields->>'installmentGroupId'=$2`, [userId, groupId]);
+          }
           const from = scope === 'upcoming' ? (legacy?.number ?? item.installmentNumber) : 1;
           const deleted = await query.unsafe(`DELETE FROM ${schema}.transactions
             WHERE user_id=$1 AND installment_group_id=$2 AND installment_number >= $3 RETURNING id`, [userId, groupId, from]);
